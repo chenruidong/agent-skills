@@ -1,0 +1,13 @@
+{
+  "checks": [
+    {
+      "kind": "script",
+      "path": "scripts/verify_discovery.py",
+      "args": [
+        "{agent}",
+        "scientific labels"
+      ]
+    }
+  ],
+  "instructions": "Assess whether the discovery description lets this agent select the skill for the documented example, and whether the example applies the stated practice."
+}

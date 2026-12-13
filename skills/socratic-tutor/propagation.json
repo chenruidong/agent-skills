@@ -1,0 +1,13 @@
+{
+  "checks": [
+    {
+      "kind": "script",
+      "path": "scripts/verify_discovery.py",
+      "args": [
+        "{agent}",
+        "Socratic tutoring"
+      ]
+    }
+  ],
+  "instructions": "Assess whether the discovery description lets this agent select socratic-tutor on explicit teach/tutor/quiz/drill requests without over-triggering on one-off explain questions."
+}

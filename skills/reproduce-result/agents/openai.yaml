@@ -1,0 +1,4 @@
+interface:
+  display_name: "Reproduce & Explain a Result"
+  short_description: "Extract minimal code and an interactive result explainer"
+  default_prompt: "Use $reproduce-result to trace this result to its data, reproduce it with independent minimal code, and explain its key steps in interactive HTML."

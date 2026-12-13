@@ -1,0 +1,4 @@
+{
+  "checks": [{"kind": "unittest", "path": "tests", "timeout": 120}],
+  "instructions": "Require the skill tests to pass. Confirm the installed SKILL.md has the Access section: trusted Tailscale accounts are the only access control; no keys, tokens or owner-only checks are added to tailnet apps; apps stay on 127.0.0.1 behind tailscale serve, never Funnel or a LAN address. Confirm publishing step 2 no longer asks for an owner check, and assess whether this agent would follow the section when it creates or changes a tailnet app."
+}

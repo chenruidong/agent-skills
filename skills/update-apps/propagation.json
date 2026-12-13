@@ -1,0 +1,10 @@
+{
+  "checks": [
+    {
+      "kind": "unittest",
+      "path": "tests",
+      "timeout": 420
+    }
+  ],
+  "instructions": "Review the skill instructions and host-local unit test results for this agent."
+}

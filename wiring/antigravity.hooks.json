@@ -1,0 +1,18 @@
+{
+  "thread-handoff": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"__PYTHON__\" \"$HOME/.agents/skills/thread-handoff/scripts/thread_hook.py\"",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"__PYTHON__\" \"$HOME/.agents/skills/thread-handoff/scripts/thread_hook.py\"",
+        "timeout": 10
+      }
+    ]
+  }
+}

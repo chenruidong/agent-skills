@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+.threads
+.threads-project
+/scripts/sync_public.py
+/tests/test_privacy_gate.py
+

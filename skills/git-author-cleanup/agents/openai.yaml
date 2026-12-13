@@ -1,0 +1,4 @@
+interface:
+  display_name: "Git Author Cleanup"
+  short_description: "Safely remove unwanted Git attribution"
+  default_prompt: "Use $git-author-cleanup to remove unwanted co-author attribution from this repository history safely."

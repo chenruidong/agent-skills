@@ -1,0 +1,27 @@
+{
+  "description": "thread-handoff: append-only logs and checked code-sync guidance (shared with Claude Code)",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"__PYTHON__\" \"$HOME/.agents/skills/thread-handoff/scripts/thread_hook.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"__PYTHON__\" \"$HOME/.agents/skills/thread-handoff/scripts/thread_hook.py\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

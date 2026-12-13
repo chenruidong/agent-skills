@@ -1,0 +1,4 @@
+{
+  "checks": [{"kind": "unittest", "path": "tests", "timeout": 180}],
+  "instructions": "Require pinning, publish, nightly sequencing (source skipped, waiting on drift, failure and interruption not retried silently, latest request only), status, schedule and worker tests to pass. Assess the installed skill and the CLI contract for this agent. Windows scheduling is not provided."
+}
