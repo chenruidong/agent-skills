@@ -31,8 +31,8 @@ from pathlib import Path
 
 PLIST = Path("~/Library/LaunchAgents/com.ruidong.apps-dashboard.plist").expanduser()
 DEFAULT_CHECKOUT = Path("~/code/apps-dashboard").expanduser()
-REPO_SSH = "git@github.com:chenruidong/apps-dashboard.git"
-REPO_GH = "chenruidong/apps-dashboard"
+REPO_SSH = "git@github.com:chenruidong/apps_dashboard_public.git"
+REPO_GH = "chenruidong/apps_dashboard_public"
 TAILSCALE = ("/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale",
              "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
 DESCRIPTION = "Every web app this Mac serves: status, links, codebase, LaunchAgent."

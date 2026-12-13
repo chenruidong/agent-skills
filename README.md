@@ -14,7 +14,7 @@ Original skills in this repository are released under the [MIT License](LICENSE)
 | [`propagate`](skills/propagate/SKILL.md) | Ruidong Chen | `MIT` | Original |
 | [`git-author-cleanup`](skills/git-author-cleanup/SKILL.md) | Ruidong Chen | `MIT` | Original |
 | [`local-app-troubleshoot`](skills/local-app-troubleshoot/SKILL.md) | Ruidong Chen | `MIT` | Original |
-| [`apps-dashboard`](skills/apps-dashboard/SKILL.md) | Ruidong Chen | `MIT` | [Original](https://github.com/chenruidong/apps-dashboard) |
+| [`apps-dashboard`](skills/apps-dashboard/SKILL.md) | Ruidong Chen | `MIT` | [Original](https://github.com/chenruidong/apps_dashboard_public) |
 | [`update-apps`](skills/update-apps/SKILL.md) | Ruidong Chen | `MIT` | Original |
 | [`temporary-tailnet-preview`](skills/temporary-tailnet-preview/SKILL.md) | Ruidong Chen | `MIT` | Original |
 | [`reproduce-result`](skills/reproduce-result/SKILL.md) | Ruidong Chen | `MIT` | Original |

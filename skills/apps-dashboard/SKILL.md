@@ -1,11 +1,11 @@
 ---
 name: apps-dashboard
-description: Keep this Mac's apps dashboard current. It is the owner-only page at the node's bare tailnet URL (https://node.ts.net/, repo github.com/chenruidong/apps-dashboard) listing every web app the Mac serves, with status, links, codebase and LaunchAgent. Use whenever you create, publish, restart, update, move or remove a website or web app on this Mac that is served over the tailnet (`tailscale serve`) or runs as a local web server under a LaunchAgent. That covers a new server or `tailscale serve --https=…`, a `launchctl kickstart`/reinstall, new code in the checkout an app runs from, a changed port or path, and unpublishing. After the change, register the app and check it is up. Also use when the user asks what this machine serves, for the dashboard link, or whether a tailnet site is up.
+description: Keep this Mac's apps dashboard current. It is the owner-only page at the node's bare tailnet URL (https://node.ts.net/, repo github.com/chenruidong/apps_dashboard_public) listing every web app the Mac serves, with status, links, codebase and LaunchAgent. Use whenever you create, publish, restart, update, move or remove a website or web app on this Mac that is served over the tailnet (`tailscale serve`) or runs as a local web server under a LaunchAgent. That covers a new server or `tailscale serve --https=…`, a `launchctl kickstart`/reinstall, new code in the checkout an app runs from, a changed port or path, and unpublishing. After the change, register the app and check it is up. Also use when the user asks what this machine serves, for the dashboard link, or whether a tailnet site is up.
 metadata:
   version: "1.3.0"
   author: "Ruidong Chen"
   license: "MIT"
-  source: "https://github.com/chenruidong/apps-dashboard"
+  source: "https://github.com/chenruidong/apps_dashboard_public"
 ---
 
 # apps-dashboard: register, then check
@@ -31,7 +31,7 @@ when they ask (next section).
 ## Setting the dashboard up on a Mac
 
 `appsd install` (only when the user asked for it on that Mac) is idempotent and stops at the first
-problem. It clones github.com/chenruidong/apps-dashboard to `~/code/apps-dashboard` if missing. An
+problem. It clones github.com/chenruidong/apps_dashboard_public to `~/code/apps-dashboard` if missing. An
 existing checkout is fast-forwarded only with `--update`, through code_sync, which refuses a dirty, ahead
 or owned checkout. It then runs the tests and installs the LaunchAgent. The loopback port is the
 installed one, else the first free of 8790-8799. It publishes the dashboard on the tailnet: at the bare
@@ -182,4 +182,4 @@ ones that matter to the user. `--strict` makes warnings fail too.
 
 ---
 
-Authored by Ruidong Chen (MIT License). Companion skill for [apps-dashboard](https://github.com/chenruidong/apps-dashboard).
+Authored by Ruidong Chen (MIT License). Companion skill for [apps-dashboard](https://github.com/chenruidong/apps_dashboard_public).
