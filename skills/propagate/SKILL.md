@@ -1,8 +1,8 @@
 ---
 name: propagate
-description: Roll out a tested shared-kit skill to every Mac asynchronously, without SSH. Publish the pinned, tested version here; each Mac's 03:00 LaunchAgent installs only that skill from its own Dropbox copy of the kit, runs the reviewed checks and a read-only Codex/Claude/Antigravity assessment, and writes a receipt back to Dropbox. Use when asked to propagate, roll out or publish a skill to the other Macs, to see how a rollout stands, to set up or check a Mac's nightly schedule, or when asked what last night's propagate run did.
+description: Roll out tested shared-kit skills across Macs asynchronously via Dropbox and each host's 03:00 LaunchAgent (no SSH), recording per-agent verification receipts. Use when publishing or retiring a skill, checking rollout status, setting up the nightly schedule, or reviewing last night's propagate run.
 metadata:
-  version: "2.2.0"
+  version: "2.4.1"
   author: "Ruidong Chen"
   license: "MIT"
 ---
@@ -66,9 +66,14 @@ and for each agent installed on this Mac (the source pair itself is skipped):
   a backup of the previous copy in `~/.agents/skills-backup`;
 - checks the installed bytes and the agent's discovery link (skipping skills not enabled for that agent in `kit.py`);
 - runs the recipe checks (the skill's `propagation.json`, else its `tests/`);
-- runs a fresh read-only headless assessment with that Mac's existing Codex, Claude, or Antigravity (`agy`) login (on an Antigravity Mac without the `agy` CLI installed, writes a distinct `INSTALLED-UNASSESSED` receipt after installing and running non-adapter checks, never faking `PASSED`);
+- runs a fresh assessment, without tools and inside a macOS sandbox, with that Mac's existing Codex or Antigravity (`agy`) login, or a long-lived token for Claude (on an Antigravity Mac without the `agy` CLI installed, writes a distinct `INSTALLED-UNASSESSED` receipt after installing and running non-adapter checks, never faking `PASSED`);
 - writes a receipt to `<kit>/rollouts/receipts/<id>/<tag>-<agent>-<attempt>.json` and a heartbeat to
   `<kit>/rollouts/hosts/<tag>.json`. Each file has a single writer, so Dropbox never has to merge.
+
+After the installs it compares every kit skill on this Mac with its published version (never published: with the kit's
+source) and reports what differs in the log, the heartbeat and `status`. It only reports: it never installs, overwrites
+or publishes anything because of a difference. An installed copy that was edited in place may hold work that exists
+nowhere else, so look at both sides before replacing either.
 
 A failed pair is not retried automatically. Fix the source, test it, and publish again, or run
 `nightly --retry-failed` on that Mac once the cause is understood (for example, a login that had
@@ -85,6 +90,7 @@ A Mac that is asleep at 03:00 runs the job when it wakes. A Mac that is off skip
 - `status [NAME] [--all]`: per rollout, every Mac/agent pair is listed as `source`, `PASSED`,
   `INSTALLED-UNASSESSED`, `FAILED: reason`, `waiting: reason`, `skipped` or `not yet run`. Below that,
   each Mac's last nightly run. Read it to the user in a few lines.
+- `differences [NAME]`: the same comparison for this Mac, now. Changes nothing.
 - `last`: the latest nightly block of this Mac's log, `~/Library/Logs/skill-propagate.log`.
 - Evidence for each attempt stays on that Mac in `~/.local/state/skill-propagate/jobs/<id>/<attempt>/`.
   It holds the install output, check output, prompt and native agent output. Keep it private.
@@ -99,6 +105,11 @@ python3 "<that Mac's kit>/skills/propagate/scripts/propagate.py" schedule instal
 This finds the kit and the `codex`/`claude`/`agy` executables (pass `--kit`, `--codex PATH`, `--claude PATH`,
 `--antigravity PATH` when they are not found). It writes `~/.config/skill-propagate/local.json`, installs the
 LaunchAgent at 03:00 (`--hour/--minute` to change it), and registers the Mac in `<kit>/rollouts/hosts/`.
+Claude needs a token of its own for these checks, because its usual sign-in expires and cannot be renewed inside the sandbox. The user
+makes one with `claude setup-token` and keeps it in a file that only they can read; never ask them to paste it to you. Then add
+`--claude-token FILE`: only the file's place is kept, in `local.json`. Without a token, or if others could read it, Claude is not
+started and the receipt says `Claude has no sign-in for nightly checks on this Mac`. A token lasts a year; an expired or cancelled one
+gives `Claude's sign-in was refused or has expired`.
 `schedule status` and `schedule uninstall` do what they say. The job runs the kit's own copy of
 `propagate.py`, so an update to propagate reaches each Mac through Dropbox. It needs a thread-handoff host
 tag (`~/.config/thread-handoff/host`).

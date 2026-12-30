@@ -271,8 +271,8 @@ class Remote:
 
 def owned(rel: str, tag: str, owners: dict) -> bool:
     parts = rel.split("/")
-    if len(parts) == 6 and parts[4] == "entries":
-        m = ts.ENTRY_RE.match(parts[5])
+    if len(parts) == 6 and parts[4] in ("entries", "requests", "automated", "labels"):
+        m = {"entries": ts.ENTRY_RE, "requests": ts.REQUEST_RE, "automated": ts.AUTO_RE, "labels": ts.LABEL_RE}[parts[4]].match(parts[5])
         return bool(m) and m["host"] == tag
     return len(parts) >= 5 and owners.get("/".join(parts[:4])) == tag
 

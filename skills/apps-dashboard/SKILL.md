@@ -1,6 +1,6 @@
 ---
 name: apps-dashboard
-description: Keep this Mac's apps dashboard current. It is the owner-only page at the node's bare tailnet URL (https://node.ts.net/, repo github.com/chenruidong/apps_dashboard_public) listing every web app the Mac serves, with status, links, codebase and LaunchAgent. Use whenever you create, publish, restart, update, move or remove a website or web app on this Mac that is served over the tailnet (`tailscale serve`) or runs as a local web server under a LaunchAgent. That covers a new server or `tailscale serve --https=…`, a `launchctl kickstart`/reinstall, new code in the checkout an app runs from, a changed port or path, and unpublishing. After the change, register the app and check it is up. Also use when the user asks what this machine serves, for the dashboard link, or whether a tailnet site is up.
+description: Keep this Mac's tailnet apps dashboard current (register and verify after creating, updating, restarting, moving, or unpublishing any `tailscale serve` or LaunchAgent web app). Also use when asked what this machine serves, for the dashboard URL, or whether a tailnet site is up.
 metadata:
   version: "1.3.0"
   author: "Ruidong Chen"

@@ -30,7 +30,10 @@ def main():
     ap.add_argument('--agent',required=True,choices=['codex','claude','antigravity'])
     ap.add_argument('--evidence',required=True,type=Path)
     ap.add_argument('--executable',required=True)
+    ap.add_argument('--attended',action='store_true',help='a person is watching: the agent runs with their own settings and hooks, and outside any lock of ours')
     args=ap.parse_args()
+    if not args.attended or not sys.stdin.isatty():
+        raise SystemExit('Not without a person: this probe starts an agent that cannot be locked in. Run it yourself in your terminal, with --attended.')
     tag=Path.home()/'.config/thread-handoff/host'
     if not tag.exists() or tag.read_text().strip()!=args.host:
         raise SystemExit('Host tag mismatch')
@@ -39,7 +42,10 @@ def main():
              CODE_SYNC_CONFIG=str(root/'config/repos.json'),XDG_CACHE_HOME=str(root/'cache'),
              GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL=os.devnull,
              GIT_TERMINAL_PROMPT='0',PYTHONDONTWRITEBYTECODE='1')
-    for key in ('THREAD_STORE_ROOT','THREAD_DEFAULT_PROJECT','THREAD_PROJECT','THREAD_HANDOFF_DISABLE'):
+    # The probe agent must look like a top-level session: an inherited outer agent id would mark it as a
+    # delegated run, which records no user request.
+    for key in ('THREAD_STORE_ROOT','THREAD_DEFAULT_PROJECT','THREAD_PROJECT','THREAD_HANDOFF_DISABLE',
+                'ANTIGRAVITY_CONVERSATION_ID','CLAUDE_CODE_SESSION_ID','CODEX_THREAD_ID','CODEX_SESSION_ID'):
         env.pop(key,None)
     branch='task/'+args.agent+'-sync-probe'
     origin=root/'remote.git'
@@ -125,11 +131,17 @@ def main():
             'thread_log_written':bool(native_entries) and '## Current state' in text,
             'thread_marked_done':'[done]' in thread_summary,
             'prompt_hook_native_evidence':bool(cache),'startup_updated_output':'updated' in log_raw and 'work-start' in log_raw}
+    # Installed versions that record user requests must have filed this probe's prompt verbatim; this adapter
+    # runs from the kit live, so an older installed thread-handoff (no requests) is not held to it.
+    requests=threadstore.Thread(store/thread).requests() if hasattr(threadstore,'REQUEST_LIMIT') else None
+    if requests is not None:
+        checks['request_recorded_verbatim']=any(r['body'].strip()==prompt.strip() for r in requests)
     result={'at':dt.datetime.now(dt.timezone.utc).isoformat(),'host':args.host,'agent':args.agent,'fixture':str(root),
             'branch':branch,'remote_before':remote_before,'head':head,'remote_after':remote_after,'checks':checks,
             'state':'passed' if all(checks.values()) else 'failed-or-incomplete','native_exit':exit_code,
             'stdout':str(stdout),'stderr':str(stderr),'hook_turn_files':[str(p) for p in cache],
             'thread_entries':[str(p) for p in entries],'native_thread_entries':[str(p) for p in native_entries],
+            'thread_requests':[r['path'] for r in requests] if requests is not None else None,
             'prompt_sha256':hashlib.sha256(prompt.encode()).hexdigest()}
     evidence=dest/(stamp+'-'+args.agent+'-runtime.json')
     evidence.write_text(json.dumps(result,indent=2)+'\n',encoding='utf-8')

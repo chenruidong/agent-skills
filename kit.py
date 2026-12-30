@@ -14,6 +14,8 @@
     install.sh --retire NAME [--apply]
                                    uninstall only that retired skill (see RETIRED): its hooks and
                                    Antigravity plugin first, then its folder and discovery links
+    install.sh audit-mcp           read-only hygiene audit of MCP configs, hook timeouts, and duplicate
+                                   skill roots across Claude Code, Codex, and Antigravity
 
 Layout it installs (the same on every Mac):
     ~/.agents/skills/<name>/            the skill (Codex reads it here)
@@ -68,11 +70,6 @@ SKILLS = {
     "reproduce-result": [],
     "codex-subagent": [],
     "iphone-tailnet": [],
-    "blast-radius": [],
-    "principle-prove-it-works": [],
-    "principle-model-the-domain": [],
-    "principle-separate-before-serializing-shared-state": [],
-    "socratic-tutor": [],
 }
 # Skills linked for only some Claude/Codex agents (default: claude + codex).
 AGENTS_FOR = {
@@ -92,11 +89,6 @@ ANTIGRAVITY_SKILLS = {
     "reproduce-result",
     "codex-subagent",
     "iphone-tailnet",
-    "blast-radius",
-    "principle-prove-it-works",
-    "principle-model-the-domain",
-    "principle-separate-before-serializing-shared-state",
-    "socratic-tutor",
 }
 
 
@@ -106,7 +98,13 @@ def agents_for(name):
         return base + ("antigravity",)
     return base
 # Skills to remove wherever they are found; --apply moves them to SKILL_BACKUPS.
-RETIRED = {}
+RETIRED = {
+    "principle-prove-it-works": "ablated 2026-12-30: 0 real invocations and 0% lift on frontier models",
+    "principle-model-the-domain": "ablated 2026-12-30: 0 real invocations and redundant with frontier models",
+    "principle-separate-before-serializing-shared-state": "ablated 2026-12-30: 0 real invocations and 0% architectural lift",
+    "blast-radius": "ablated 2026-12-30: 0% lift on frontier models (ablated runs faster with equal recall)",
+    "socratic-tutor": "ablated 2026-12-30: 0 real user invocations; frontier models do Socratic tutoring natively",
+}
 
 MARK_BEGIN = "<!-- thread-handoff:begin (managed by thread-handoff-kit/install.sh; edits inside are overwritten) -->"
 MARK_END = "<!-- thread-handoff:end -->"
@@ -919,9 +917,170 @@ def stage(names):
         print(f"thread-handoff rule: staged from {CLAUDE_MD}")
 
 
+def _parse_codex_mcp_sections(path: Path):
+    """Minimal stdlib-only TOML reader for [mcp_servers.<name>] tables (Python 3.8+ safe)."""
+    servers = {}
+    if not path.is_file():
+        return servers
+    cur = None
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^\[mcp_servers\.([A-Za-z0-9_.\"-]+)\]$", line)
+        if m:
+            name = m.group(1).strip('"')
+            if "." not in name:
+                cur = servers.setdefault(name, {})
+            else:
+                cur = None
+            continue
+        if line.startswith("["):
+            cur = None
+            continue
+        if cur is not None and "=" in line:
+            k, v = [p.strip() for p in line.split("=", 1)]
+            if k in ("command", "enabled", "cwd", "url"):
+                if v in ("true", "false"):
+                    cur[k] = (v == "true")
+                else:
+                    cur[k] = v.strip('"').strip("'")
+    return servers
+
+
+def audit_mcp():
+    """Read-only hygiene audit of MCP configs, Codex hook timeouts, and duplicate skill roots."""
+    findings = []
+    per_agent = {"claude": set(), "codex": set(), "antigravity": set()}
+
+    # 1. Claude Code (~/.claude.json)
+    claude_json = HOME / ".claude.json"
+    print("\n== MCP servers: Claude Code (~/.claude.json)")
+    if claude_json.is_file():
+        try:
+            data = json.loads(claude_json.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"   ERROR reading {claude_json}: {exc}")
+            data = {}
+        servers = data.get("mcpServers") or {}
+        if not servers:
+            print("   (none)")
+        for name, cfg in sorted(servers.items()):
+            per_agent["claude"].add(name)
+            cmd = cfg.get("command") if isinstance(cfg, dict) else None
+            url = cfg.get("url") or (cfg.get("serverUrl") if isinstance(cfg, dict) else None)
+            target = cmd or url or "<unknown>"
+            note = ""
+            if cmd and (cmd.startswith(("/", ".")) and not Path(cmd).exists()):
+                note = " [MISSING BINARY]"
+                findings.append(f"claude MCP `{name}` points to missing binary: {cmd}")
+            elif cmd and ("-next" in cmd or "/tmp/" in cmd):
+                note = " [EXPERIMENTAL PATH]"
+                findings.append(f"claude MCP `{name}` points to an experimental/temporary path: {cmd}")
+            print(f"   - {name}: {target}{note}")
+    else:
+        print("   (file absent)")
+
+    # 2. Codex (~/.codex/config.toml)
+    codex_toml = HOME / ".codex/config.toml"
+    print("\n== MCP servers: Codex (~/.codex/config.toml)")
+    codex_servers = _parse_codex_mcp_sections(codex_toml)
+    if not codex_servers:
+        print("   (none)")
+    for name, cfg in sorted(codex_servers.items()):
+        enabled = cfg.get("enabled", True)
+        if enabled:
+            per_agent["codex"].add(name)
+        cmd = cfg.get("command") or cfg.get("url") or "<unknown>"
+        notes = []
+        if not enabled:
+            notes.append("DISABLED")
+            findings.append(f"codex MCP `{name}` is disabled (enabled = false); remove dead config block")
+        if cfg.get("command") and cfg["command"].startswith("./"):
+            notes.append("RELATIVE PATH")
+            findings.append(f"codex MCP `{name}` uses fragile relative command path: {cfg['command']}")
+        elif cfg.get("command") and cfg["command"].startswith("/") and not Path(cfg["command"]).exists():
+            notes.append("MISSING BINARY")
+            findings.append(f"codex MCP `{name}` points to missing binary: {cfg['command']}")
+        elif cfg.get("command") and ("-next" in cfg["command"] or "/tmp/" in cfg["command"]):
+            notes.append("EXPERIMENTAL PATH")
+            findings.append(f"codex MCP `{name}` points to an experimental/temporary path: {cfg['command']}")
+        tag = f" [{', '.join(notes)}]" if notes else ""
+        print(f"   - {name}: {cmd}{tag}")
+
+    # 3. Antigravity (~/.gemini/config/mcp_config.json + plugin mcp_config.json)
+    print("\n== MCP servers: Antigravity (~/.gemini/config/)")
+    agy_entries = []
+    root_mcp = HOME / ".gemini/config/mcp_config.json"
+    if root_mcp.is_file() and root_mcp.stat().st_size > 0:
+        try:
+            d = json.loads(root_mcp.read_text(encoding="utf-8"))
+            for name, cfg in sorted((d.get("mcpServers") or {}).items()):
+                agy_entries.append(("user", name, cfg))
+        except Exception as exc:
+            findings.append(f"antigravity mcp_config.json is invalid JSON: {exc}")
+    if AGY_PLUGINS.is_dir():
+        for pdir in sorted(AGY_PLUGINS.iterdir()):
+            pmcp = pdir / "mcp_config.json"
+            if pmcp.is_file() and pmcp.stat().st_size > 0:
+                try:
+                    d = json.loads(pmcp.read_text(encoding="utf-8"))
+                    for name, cfg in sorted((d.get("mcpServers") or {}).items()):
+                        agy_entries.append((f"plugin:{pdir.name}", name, cfg))
+                except Exception as exc:
+                    findings.append(f"antigravity plugin {pdir.name}/mcp_config.json invalid: {exc}")
+    if not agy_entries:
+        print("   (none)")
+    for src, name, cfg in agy_entries:
+        per_agent["antigravity"].add(name)
+        eager = [t for t, tc in ((cfg.get("tools") or {}).items() if isinstance(cfg, dict) else [])
+                 if isinstance(tc, dict) and tc.get("eager")]
+        target = (cfg.get("serverUrl") or cfg.get("command") or "<unknown>") if isinstance(cfg, dict) else "<unknown>"
+        note = f" [EAGER TOOLS: {', '.join(eager)}]" if eager else ""
+        if eager:
+            findings.append(f"antigravity MCP `{name}` ({src}) marks {len(eager)} tool(s) eager; disable plugin if unused")
+        print(f"   - {name} ({src}): {target}{note}")
+
+    # 4. Cross-agent parity check for user-configured MCPs (excluding Codex bundled node_repl)
+    user_mcps = (per_agent["claude"] | per_agent["codex"] | per_agent["antigravity"]) - {"node_repl", "gemini-api-docs"}
+    for name in sorted(user_mcps):
+        missing = [a for a in ("claude", "codex", "antigravity") if name not in per_agent[a]]
+        if missing:
+            findings.append(f"MCP `{name}` is not configured across all agents (missing in: {', '.join(missing)})")
+
+    # 5. Codex hooks.json timeout check (Codex clamps SessionEnd > 3s)
+    if CODEX_HOOKS.is_file():
+        try:
+            hd = json.loads(CODEX_HOOKS.read_text(encoding="utf-8"))
+            for ev in ("SessionEnd", "Stop"):
+                for grp in (hd.get("hooks") or {}).get(ev, []):
+                    for hk in grp.get("hooks", []):
+                        t = hk.get("timeout")
+                        if isinstance(t, (int, float)) and t > 3:
+                            findings.append(f"codex hooks.json `{ev}` timeout={t}s exceeds 3s clamp")
+        except Exception:
+            pass
+
+    # 6. Antigravity duplicate skill roots (~/.gemini/skills vs ~/.gemini/config/skills)
+    legacy_gem = HOME / ".gemini/skills"
+    cfg_gem = LINK_DIRS["antigravity"]
+    if legacy_gem.is_dir() and cfg_gem.is_dir():
+        dups = sorted({p.name for p in legacy_gem.iterdir() if not p.name.startswith(".")}
+                      & {p.name for p in cfg_gem.iterdir() if not p.name.startswith(".")})
+        if dups:
+            findings.append(f"duplicate Antigravity skill entries in both ~/.gemini/skills and ~/.gemini/config/skills: {', '.join(dups)}")
+
+    print("\n== Hygiene findings")
+    if findings:
+        for f in findings:
+            print(f"   - {f}")
+    else:
+        print("   none; MCP configs, hook timeouts, and skill roots look clean.")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", nargs="?", default="status", choices=["status", "stage"])
+    ap.add_argument("command", nargs="?", default="status", choices=["status", "stage", "audit-mcp"])
     ap.add_argument("names", nargs="*", help="skills for `stage` (default: all)")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--replace", action="append", default=[], metavar="NAME|all")
@@ -930,6 +1089,10 @@ def main():
     ap.add_argument("--retire", action="append", default=[], metavar="NAME",
                     help="uninstall this retired skill only (hooks, plugin, folder, links); installs nothing else")
     a = ap.parse_args()
+    if a.command == "audit-mcp":
+        print(f"agent-skills kit: {KIT}\nhome: {HOME}   python: {sys.executable}")
+        audit_mcp()
+        return
     names = a.only or a.names or ([] if a.retire else list(SKILLS))
     bad = [n for n in names + [r for r in a.replace if r != "all"] if n not in SKILLS]
     if bad:

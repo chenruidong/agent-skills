@@ -24,6 +24,7 @@ Files whose name differs from their id (Dropbox conflicted copies) and unreadabl
 {"schema": 1, "kit": "/Users/alice/Dropbox/agent-skills",
  "python": "/Users/alice/miniconda/bin/python3",
  "agents": {"codex": "/Users/alice/.local/bin/codex", "claude": "/Users/alice/.local/bin/claude", "antigravity": "/Users/alice/.local/bin/agy"},
+ "claude_token_file": "/Users/alice/.config/example/claude-token",
  "schedule": "03:00"}
 ```
 
@@ -33,6 +34,10 @@ Files whose name differs from their id (Dropbox conflicted copies) and unreadabl
   (`antigravity` resolves to the `agy` binary). `null` means that CLI is not on this Mac (skipped, except
   Antigravity Macs with `~/.gemini/config` present perform install-only verification and write a distinct
   `installed-unassessed` receipt rather than `passed`).
+- `claude_token_file`: where this Mac keeps a token from `claude setup-token`, set with `--claude-token FILE`. The file must be a plain
+  file, not a link, owned by this user and closed to everybody else, also by access rules (ACLs). Nobody else may be able to change it, the
+  folders on the way, or `local.json`. The token itself is never in the settings, a receipt, a log or a command line. A later
+  `schedule install` without the option keeps the place.
 - The host tag is read at run time from `~/.config/thread-handoff/host`.
 - Re-run `schedule install` after moving the kit or an agent; it is safe to repeat. The LaunchAgent's
   PATH is that list plus the system directories.
@@ -43,7 +48,8 @@ If the skill has `tests/`, the default is unittest discovery of `test_*.py`; zer
 Thread-handoff also has a disposable native workflow probe (`scripts/verify_thread_handoff.py`). It
 checks startup fast-forward, a named-file pushed checkpoint, the local remote SHA, a clean checkout,
 the released lease, native hook evidence and the thread log. Git writes go only to temporary local
-repositories.
+repositories. It starts an agent with the person's own hooks and with commands, which no lock can hold without taking away what it tests.
+So the nightly job does not run it, and its receipt says so (`not_run`). Run it yourself, with `--attended`, before publishing.
 
 For other checks, put a reviewed `propagation.json` in the selected skill:
 
@@ -61,21 +67,20 @@ For other checks, put a reviewed `propagation.json` in the selected skill:
 Only Python scripts under that skill may be selected. Paths are relative POSIX paths and cannot
 escape through `..` or nested symlinks. Scripts are reviewed, version-pinned trusted code and run
 with normal host permissions, not in an OS sandbox. Args are passed without a shell; the exact tokens
-`{agent}`, `{host}`, `{evidence}` and `{executable}` are replaced. Timeouts are 1-900 seconds per
+`{agent}`, `{host}` and `{evidence}` are replaced. A check may not start an agent (`{executable}` is refused). Timeouts are 1-900 seconds per
 check, 120 for installation and 240 for the assessment. Checks must assert meaningful behavior and
 return nonzero on failure. Fix the source, retest, and publish again, rather than letting each Mac
 run a different version.
 
 ## Assessment
 
-The packet assessment uses each Mac's existing CLI model selection and login. Codex runs with a
-read-only sandbox, shell and delegation disabled, and an empty MCP override. Claude runs with Read
-only, prompting actions denied, and no MCP servers. Antigravity (`agy`) runs with `--sandbox`,
-`--disable-slash-commands`, a disposable `--settings` file denying `command(*)`, `write_file(*)`,
-`mcp(*)`, `read_url(*)`, and `execute_url(*)`, `--output-format stream-json`, `--json-schema`,
-`--print-timeout 180s`, and global kit hooks disabled (`THREAD_HANDOFF_DISABLE=1`,
-`CLUSTER_JOBS_DISABLE=1`, `FASTITER_DISABLE=1`). Acceptance needs the checks, the installed bytes
-and discovery link, zero disallowed tool calls or soft denials, and a structured `passed` verdict.
+Codex and Antigravity run with their existing login, Claude with the token from `claude_token_file`, each with its own default model, through `scripts/locked_agent.py` (macOS only; elsewhere the
+assessment fails). It gets no tools and an empty temporary home, so none of the person's settings, hooks, plugins or servers. Everything it
+starts is inside a macOS sandbox where no other program can start and that can read only system files, the program and its login, write only that temporary folder (for Codex also its
+own login, which renews itself) and reach only the agent's own service. Claude gets its token as `CLAUDE_CODE_OAUTH_TOKEN` and an empty
+settings folder. The token's file, `.credentials.json`, `~/.claude.json` and the keychain stay closed to it, and it never falls back to them. The lock is tried before every question. If it does not hold, or
+somebody else on the Mac could change the agent's program, nothing is asked and the receipt says `failed`. Acceptance needs the checks,
+the installed bytes and discovery link, no tool use, and a complete `passed` verdict.
 A bare exit 0 is not enough.
 
 Interfaces were checked against installed help and the official

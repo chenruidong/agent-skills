@@ -28,7 +28,8 @@ class IcloudLocal(unittest.TestCase):
                           DROPBOX_ROOT=str(self.work), XDG_CACHE_HOME=str(self.temp/'cache'),
                           CODE_SYNC_CONFIG=str(self.temp/'config/repos.json'),
                           GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
-        for name in ('THREAD_PROJECT', 'THREAD_STORE_ROOT', 'THREAD_DEFAULT_PROJECT', 'THREAD_HOST_TAG'):
+        for name in ('THREAD_PROJECT', 'THREAD_STORE_ROOT', 'THREAD_DEFAULT_PROJECT', 'THREAD_HOST_TAG',
+                     *(k for _, keys in ts.SESSION_FAMILIES for k in keys)):   # the chat running these tests
             os.environ.pop(name, None)
         self.git(self.repo, 'init', '-q', '-b', 'main')
         self.git(self.repo, 'config', 'user.name', 'Fixture')
