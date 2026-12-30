@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.iphone-tailnet</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>/Users/YOU/.local/share/iphone-tailnet/relay.sh</string></array>
+  <!-- Optional: uncomment for additional phones using a separate config file -->
+  <!--
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>IPHONE_TAILNET_CONF</key><string>/Users/YOU/.config/iphone-tailnet/phone2/device.env</string>
+  </dict>
+  -->
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>/Users/YOU/.config/iphone-tailnet/relay.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOU/.config/iphone-tailnet/relay.log</string>
+</dict>
+</plist>

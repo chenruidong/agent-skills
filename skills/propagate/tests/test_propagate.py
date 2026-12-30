@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -228,6 +229,114 @@ class NightlyTests(Base):
                 self.nightly(self.passing([]))
 
 
+class DifferenceTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.source = self.kit / "skills/demo"
+
+    def install(self, link=False):
+        place = self.source if link else self.home / ".agents/skills/demo"
+        if not link:
+            shutil.copytree(str(self.source), str(place))
+        for a in ("codex", "claude"):
+            d = p.discovery_path(a, "demo")
+            d.parent.mkdir(parents=True, exist_ok=True)
+            d.symlink_to(place)
+        return place
+
+    def edit(self, place, text="edited\n"):
+        with (place / "SKILL.md").open("a") as f:
+            f.write(text)
+
+    def found(self, only=None):
+        return [what for _, what in p.differences(self.kit, only)]
+
+    def test_nothing_to_say_when_all_is_as_published(self):
+        self.install()
+        self.assertEqual(self.found(), [])                      # never published, and the same as the source
+        self.publish()
+        self.assertEqual(self.found(), [])
+
+    def test_an_edited_copy_and_an_edited_source_are_told_apart(self):
+        place = self.install()
+        self.publish()
+        self.edit(place)
+        self.assertEqual(self.found(), ["for codex/claude, the installed copy is not the published version: SKILL.md"])
+        self.edit(self.source)
+        source, copy = self.found()
+        self.assertIn("the kit's source is not the published version", source)
+        self.assertIn("but the same as the kit's source: SKILL.md", copy)
+
+    def test_a_linked_skill_reports_an_unpublished_edit(self):
+        self.install(link=True)
+        self.publish()
+        self.assertEqual(self.found(), [])
+        self.edit(self.source)
+        self.assertIn("linked to the kit, so the unpublished source is in use here", self.found()[1])
+
+    def test_a_skill_that_was_never_published_is_compared_with_the_source(self):
+        (self.install() / "extra.md").write_text("x")
+        self.assertEqual(self.found(), ["for codex/claude, the installed copy differs from the kit's source, which was never published: extra.md"])
+        self.assertEqual(self.found(["other"]), [])
+
+    def test_one_that_cannot_be_read_does_not_stop_the_others(self):
+        (self.install() / "SKILL.md").unlink()
+        self.publish()
+        other = self.kit / "rollouts/requests/20990101T000000Z-odd-1.json"
+        p.save(other, {"schema": 2, "id": other.stem, "created": "2099", "skill": "odd", "source": "m1/claude"})
+        self.assertEqual([n for n, w in p.differences(self.kit) if "could not be compared" in w], ["demo", "odd"])
+
+    def test_a_retired_skill_that_is_still_here(self):
+        self.install()
+        r = self.publish()
+        r = dict(r, kind="retire", id=r["id"] + "-retire", created="2099")
+        p.save(self.kit / "rollouts/requests" / (r["id"] + ".json"), r)
+        self.assertEqual(self.found(), ["for codex/claude/antigravity, it was retired but is still installed here"])
+        for a in ("codex", "claude"):
+            p.discovery_path(a, "demo").unlink()
+        shutil.rmtree(str(self.home / ".agents/skills/demo"))
+        self.assertEqual(self.found(), [])
+        for text in ("{not json", '{"hooks": ["x"]}', '{"hooks": {"Stop": [{"hooks": [{"command": "x", "args": null}]}]}}'):
+            for f in (".codex/hooks.json", ".claude/settings.json"):
+                (self.home / f).write_text(text)
+            self.assertEqual(self.found(), [], text)
+
+    def test_a_copy_for_an_agent_that_is_no_longer_enabled_and_a_broken_link(self):
+        place = self.install()
+        (self.kit / "kit.py").write_text('AGENTS_FOR = {"demo": ("codex",)}\n')
+        self.publish("m1/codex")
+        p.discovery_path("claude", "demo").unlink()
+        shutil.copytree(str(place), str(p.discovery_path("claude", "demo")))
+        self.edit(p.discovery_path("claude", "demo"))
+        self.assertEqual(self.found(), ["for claude, the installed copy is not the published version: SKILL.md"])
+        shutil.rmtree(str(place))
+        self.assertIn("for codex, the link to it leads nowhere", self.found())
+
+    def test_a_run_for_one_skill_still_reports_them_all(self):
+        self.edit(self.install())
+        self.nightly(self.passing([]), only=["other"])
+        self.assertEqual([d["skill"] for d in p.heartbeats(self.kit)["m1"]["differences"]], ["demo"])
+
+    def test_the_nightly_run_reports_and_changes_nothing(self):
+        place = self.install()
+        self.publish()
+        self.edit(place, "work that exists nowhere else\n")
+        files = lambda: {str(f): f.read_bytes() for d in (place, self.source) for f in d.rglob("*") if f.is_file()}
+        before = files()
+        ok, lines = self.nightly(self.passing([]))
+        self.assertTrue(ok)
+        self.assertEqual(files(), before)
+        self.assertTrue(any(x.startswith("differs: demo: for codex/claude") for x in lines))
+        self.assertEqual([d["skill"] for d in p.heartbeats(self.kit)["m1"]["differences"]], ["demo"])
+        shown = []
+        p.status(self.kit, say=shown.append)
+        self.assertTrue(any("differs: demo: for codex/claude" in x for x in shown))
+        with patch.object(p, "differences", side_effect=RuntimeError("x")):
+            ok, lines = self.nightly(self.passing([]))
+        self.assertTrue(ok)
+        self.assertIn("differs: all: could not be compared: x", lines)
+
+
 class StatusTests(Base):
     def test_status_shows_pairs_and_quiet_macs(self):
         request = self.publish()
@@ -287,6 +396,36 @@ class ScheduleTests(Base):
         self.assertEqual(beat["schedule"], "03:00")
         self.assertIn("registered", beat)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS access rules")
+    def test_install_keeps_the_place_of_the_claude_token_and_not_the_token(self):
+        token, local, claude = self.root / "keep/token", self.root / "local.json", self.root / "claude"
+        script = self.kit / "skills/propagate/scripts/propagate.py"
+        for f, text in ((token, "made-up-token-" + "Ab1_" * 12), (script, "# fixture\n"), (claude, "#!/bin/sh\n")):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+        plist_path, log = self.root / "LaunchAgents/x.plist", self.root / "Logs/x.log"
+
+        def install(*more):
+            with patch.object(p, "schedule_paths", return_value=(plist_path, log)), patch.object(p, "launchctl", return_value=(0, "", "")), \
+                    patch.object(p, "find_agent", side_effect=lambda a, g=None: str(claude) if a == "claude" else None), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+                return p.main(["schedule", "install", "--kit", str(self.kit), "--local", str(local), *more]), out.getvalue()
+        token.chmod(0o644)
+        code, said = install("--claude-token", str(token))
+        self.assertEqual((code, local.exists()), (2, False))
+        self.assertIn("Claude has no sign-in", said)
+        code, said = install()
+        self.assertEqual(code, 0)
+        self.assertIn("Claude has no sign-in", said)
+        token.chmod(0o600)
+        for more in (("--claude-token", str(token)), ()):  # a later install keeps it
+            code, said = install(*more)
+            self.assertEqual((code, p.read(local)["claude_token_file"]), (0, str(token)))
+            self.assertNotIn("Claude has no sign-in", said)
+        for f in [local, plist_path, *self.kit.rglob("*.json")]:
+            self.assertNotIn("Ab1_Ab1_", f.read_text())
+            self.assertNotIn(str(token), f.read_text() if f != local else "")
+
     def test_find_agent_keeps_the_launcher_symlink(self):
         real = self.root / "versions/9.9.9/claude"
         real.parent.mkdir(parents=True)
@@ -312,11 +451,31 @@ class WorkerTests(Base):
                 "package": p.package(self.kit, "demo"), "recipe": p.recipe_for(self.kit, "demo"), "tested": "fixture"}
 
     def test_exit_zero_not_sufficient_for_assessment(self):
-        self.assertRaises(ValueError, p.assessment, "claude",
-                          {"exit": 0, "timeout": False, "stdout": json.dumps({"result": "looks good"})}, self.root)
-        denied = {"is_error": False, "permission_denials": ["Bash"], "structured_output": {}}
-        self.assertRaises(ValueError, p.assessment, "claude",
-                          {"exit": 0, "timeout": False, "stdout": json.dumps(denied)}, self.root)
+        for answer, tools in (("looks good", False), ("{}", False), ('{"verdict": "passed"}', True)):
+            self.assertRaises(ValueError, p.assessment, "claude", {"exit": 0, "timeout": False, "tools": tools, "answer": answer})
+
+    def test_a_refused_sign_in_and_a_time_out_have_their_own_words(self):
+        failed = {"exit": 1, "timeout": False, "tools": False, "answer": "", "signed_out": True}
+        with self.assertRaisesRegex(ValueError, "^Claude's sign-in was refused or has expired$"):
+            p.assessment("claude", failed)
+        for other in (dict(failed, signed_out=False), dict(failed, signed_out=False, exit=None, timeout=True), {k: v for k, v in failed.items() if k != "signed_out"}):
+            with self.assertRaisesRegex(ValueError, "^Native agent failed or timed out$"):
+                p.assessment("claude", other)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS sandbox")
+    def test_no_sign_in_becomes_a_receipt_that_says_so(self):
+        job = self.job()
+
+        def fake_bounded(argv, cwd, timeout, stdin=None, env=None):
+            if "kit.py" in " ".join(argv[:2] and map(str, argv)):
+                shutil.copytree(str(self.kit / "skills/demo"), str(self.home / ".agents/skills/demo"))
+                link = self.home / ".claude/skills/demo"
+                link.parent.mkdir(parents=True)
+                link.symlink_to(self.home / ".agents/skills/demo")
+            return {"argv": [], "exit": 0, "stdout": "", "stderr": "Ran 1 test", "timeout": False}
+        with patch.object(p, "bounded", side_effect=fake_bounded), patch.object(p.locked_agent, "try_lock", side_effect=AssertionError("it went on")), patch.object(p.locked_agent, "checked", lambda x: Path(x)):
+            result = p.worker(job, self.state)
+        self.assertEqual((result["state"], result["error"]), ("failed", "Claude has no sign-in for nightly checks on this Mac"))
 
     def test_native_timeout_kills_only_owned_child(self):
         result = p.bounded([sys.executable, "-c", "import time; time.sleep(10)"], self.root, 0.1)
@@ -373,27 +532,19 @@ class WorkerTests(Base):
                 link.symlink_to(installed, target_is_directory=True)
             elif argv[1:3] == ["-m", "unittest"]:
                 output["stderr"] = "Ran 1 test in 0.01s\nOK\n"
-            else:
-                data = dict(host="m1", agent="claude", skill="demo", fingerprint=req["package"]["fingerprint"],
-                            verdict="passed", summary="Fixture compatibility verified",
-                            evidence=["one meaningful fixture test"], limitations=["fixture only"])
-                output["stdout"] = json.dumps({"is_error": False, "permission_denials": [], "structured_output": data})
             return output
-        with patch.object(p, "bounded", side_effect=fake_native):
+        def fake_ask(agent, exe, prompt, timeout):
+            calls.append([agent, exe])
+            data = dict(host="m1", agent="claude", skill="demo", fingerprint=req["package"]["fingerprint"],
+                        verdict="passed", summary="Fixture compatibility verified",
+                        evidence=["one meaningful fixture test"], limitations=["fixture only"])
+            return {"argv": [], "exit": 0, "timeout": False, "stdout": "", "stderr": "", "tools": False, "answer": json.dumps(data)}
+        with patch.object(p, "bounded", side_effect=fake_native), patch.object(p.locked_agent, "ask", fake_ask):
             receipt = p.worker(req, self.state)
         self.assertEqual(receipt["state"], "passed", receipt.get("error"))
         self.assertEqual(len(calls), 3)
         self.assertEqual(receipt["verifier"], p.VERSION)
         self.assertTrue(Path(receipt["evidence"], "native.json").is_file())
-
-    def test_clis_keep_normal_auth_model_and_no_bypass_flags(self):
-        for agent in p.AGENTS:
-            argv = p.agent_argv(agent, agent, self.root)
-            self.assertFalse(any("bypass" in x or "danger" in x or "skip-permissions" in x for x in argv))
-            self.assertNotIn("--model", argv)
-            self.assertNotIn("--bare", argv)
-            self.assertNotIn("--continue", argv)
-            self.assertNotIn("--resume", argv)
 
 
 class AntigravityPropagateTests(Base):
@@ -407,11 +558,9 @@ class AntigravityPropagateTests(Base):
 
     def test_unknown_agent_raises_instead_of_claude_fallthrough(self):
         with self.assertRaises(ValueError):
-            p.agent_argv("other", "other", self.root)
-        with self.assertRaises(ValueError):
             p.discovery_path("other", "demo")
         with self.assertRaises(ValueError):
-            p.assessment("other", {"exit": 0, "timeout": False, "stdout": "{}"}, self.root)
+            p.assessment("other", {"exit": 0, "timeout": False, "answer": "{}", "tools": False})
 
     def test_ineligible_skill_is_skipped_for_antigravity_and_claude(self):
         (self.kit / "kit.py").write_text(
@@ -431,39 +580,15 @@ class AntigravityPropagateTests(Base):
         self.assertTrue(any("m1/antigravity: skipped: demo is not enabled for antigravity" in l for l in lines))
         self.assertTrue(any("m1/claude: skipped: demo is not enabled for claude" in l for l in lines))
 
-    def test_antigravity_assessment_accepts_clean_stream_and_rejects_soft_denial_and_tools(self):
+    def test_antigravity_assessment_needs_a_whole_answer_without_tools(self):
         payload = {"host": "m1", "agent": "antigravity", "skill": "demo", "fingerprint": "abc",
                    "verdict": "passed", "summary": "verified", "evidence": ["unittest ok"], "limitations": ["packet only"]}
-        clean = "\n".join([
-            json.dumps({"event": "init", "init": {"cwd": str(self.root)}}),
-            json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "read_file", "state": "DONE"}}),
-            json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": payload}}),
-        ])
-        self.assertEqual(p.assessment("antigravity", {"exit": 0, "timeout": False, "stdout": clean}, self.root), payload)
-
-        # Exit 0 with soft-denied action -> MUST fail
-        soft_denied = "\n".join([
-            json.dumps({"event": "result", "result": {"status": "SUCCESS", "denied_actions": [{"action": "command"}],
-                                                      "structured_output": payload}}),
-        ])
-        with self.assertRaisesRegex(ValueError, "denied"):
-            p.assessment("antigravity", {"exit": 0, "timeout": False, "stdout": soft_denied}, self.root)
-
-        # Exit 0 with disallowed tool call (run_command / write_file) -> MUST fail
-        bad_tool = "\n".join([
-            json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run_command", "state": "DONE"}}),
-            json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": payload}}),
-        ])
-        with self.assertRaisesRegex(ValueError, "Unexpected tool"):
-            p.assessment("antigravity", {"exit": 0, "timeout": False, "stdout": bad_tool}, self.root)
-
-        # Exit 0 with ERROR tool step -> MUST fail
-        err_tool = "\n".join([
-            json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "write_file", "state": "ERROR"}}),
-            json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": payload}}),
-        ])
-        with self.assertRaises(ValueError):
-            p.assessment("antigravity", {"exit": 0, "timeout": False, "stdout": err_tool}, self.root)
+        run = lambda **more: p.assessment("antigravity", dict({"exit": 0, "timeout": False, "tools": False, "answer": json.dumps(payload)}, **more))  # noqa: E731
+        self.assertEqual(run(), payload)
+        self.assertEqual(run(answer="```json\n%s\n```" % json.dumps(payload)), payload)
+        for bad in ({"tools": True}, {"exit": 1}, {"timeout": True}, {"answer": ""}, {"answer": "passed"}, {"answer": "{}"}, {"answer": json.dumps(dict(payload, verdict="blocked"))}, {"answer": json.dumps(dict(payload, more=1))}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                run(**bad)
 
     @unittest.skipIf(os.name == "nt", "Disposable POSIX discovery links")
     def test_worker_antigravity_install_only_produces_installed_unassessed_not_passed(self):
@@ -506,8 +631,7 @@ class AntigravityPropagateTests(Base):
                "machine": {"id": "m1", "tag": "m1", "kit": str(self.kit),
                            "agents": {"codex": "", "claude": "", "antigravity": "/fixture/bin/agy"}},
                "package": p.package(self.kit, "demo"), "recipe": p.recipe_for(self.kit, "demo"), "tested": "fixture"}
-        seen_env = {}
-        seen_argv = []
+        asked = []
         def fake_bounded(argv, cwd, timeout, stdin=None, env=None):
             argv = [str(a) for a in argv]
             out = {"argv": argv, "exit": 0, "timeout": False, "stdout": "", "stderr": ""}
@@ -519,28 +643,64 @@ class AntigravityPropagateTests(Base):
                 link.symlink_to(installed, target_is_directory=True)
             elif argv[1:3] == ["-m", "unittest"]:
                 out["stderr"] = "Ran 1 test in 0.01s\nOK\n"
-            else:
-                seen_argv.extend(argv)
-                seen_env.update(env or {})
-                self.assertIsNone(stdin)
-                data = dict(host="m1", agent="antigravity", skill="demo", fingerprint=req["package"]["fingerprint"],
-                            verdict="passed", summary="Fixture agy compatibility verified",
-                            evidence=["unittest ok"], limitations=["fixture only"])
-                out["stdout"] = json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": data}}) + "\n"
             return out
-        with patch.object(p, "bounded", side_effect=fake_bounded):
+        def fake_ask(agent, exe, prompt, timeout):
+            asked.append((agent, exe))
+            data = dict(host="m1", agent="antigravity", skill="demo", fingerprint=req["package"]["fingerprint"],
+                        verdict="passed", summary="Fixture agy compatibility verified",
+                        evidence=["unittest ok"], limitations=["fixture only"])
+            return {"argv": [], "exit": 0, "timeout": False, "stdout": "", "stderr": "", "tools": False, "answer": json.dumps(data)}
+        with patch.object(p, "bounded", side_effect=fake_bounded), patch.object(p.locked_agent, "ask", fake_ask):
             receipt = p.worker(req, self.state)
         self.assertEqual(receipt["state"], "passed", receipt.get("error"))
-        self.assertIn("--disable-slash-commands", seen_argv)
-        self.assertNotIn("--mode", seen_argv)
-        self.assertIn("--settings", seen_argv)
-        self.assertEqual(seen_env.get("THREAD_HANDOFF_DISABLE"), "1")
-        self.assertEqual(seen_env.get("CLUSTER_JOBS_DISABLE"), "1")
-        self.assertEqual(seen_env.get("FASTITER_DISABLE"), "1")
-        deny_cfg = p.read(Path(seen_argv[seen_argv.index("--settings") + 1]))
-        self.assertIn("command(*)", deny_cfg["permissions"]["deny"])
-        self.assertIn("write_file(*)", deny_cfg["permissions"]["deny"])
-        self.assertIn("mcp(*)", deny_cfg["permissions"]["deny"])
+        self.assertEqual(asked, [("antigravity", "/fixture/bin/agy")])
+        prompt_text = (Path(receipt["evidence"]) / "prompt.txt").read_text(encoding="utf-8")
+        self.assertIn('"installed": ' + json.dumps(str(self.home / ".agents/skills/demo")), prompt_text)
+        self.assertIn('"discovery_link": ' + json.dumps(str(self.home / ".gemini/config/skills/demo")), prompt_text)
+        self.assertIn("you have no tools", prompt_text)
+
+        def refused(*_):
+            raise p.locked_agent.NotLocked("the lock did not hold")
+        shutil.rmtree(str(self.home / ".agents/skills/demo"))
+        (self.home / ".gemini/config/skills/demo").unlink()
+        with patch.object(p, "bounded", side_effect=fake_bounded), patch.object(p.locked_agent, "ask", refused):
+            receipt = p.worker(dict(req, attempt="att-2"), self.state)
+        self.assertEqual((receipt["state"], receipt["error"]), ("failed", "the lock did not hold"))
+
+    @unittest.skipIf(os.name == "nt", "Disposable POSIX discovery links")
+    def test_nothing_in_a_recipe_starts_an_agent_unattended(self):
+        for index, check in enumerate(({"kind": "adapter", "path": "scripts/verify_thread_handoff.py", "args": ["--executable", "{executable}"], "timeout": 9},
+                                       {"kind": "script", "path": "SKILL.md", "args": ["{executable}"], "timeout": 9},
+                                       {"kind": "script", "path": "SKILL.md", "args": ["--attended"], "timeout": 9})):
+            req = {"job": "no-agent-%d" % index, "attempt": "att-1", "agent": "claude", "skill": "demo", "machine": {"id": "m1", "tag": "m1", "kit": str(self.kit), "agents": {"claude": "/x/claude"}},
+                   "package": p.package(self.kit, "demo"), "recipe": {"checks": [check], "instructions": "x"}, "tested": "fixture"}
+            ran = []
+
+            def fake_bounded(argv, cwd, timeout, stdin=None, env=None):
+                ran.append([str(x) for x in argv])
+                installed, link = self.home / ".agents/skills/demo", self.home / ".claude/skills/demo"
+                if not installed.exists():
+                    shutil.copytree(str(self.kit / "skills/demo"), str(installed))
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    link.symlink_to(installed, target_is_directory=True)
+                return {"argv": [str(x) for x in argv], "exit": 0, "timeout": False, "stdout": "", "stderr": ""}
+            data = dict(host="m1", agent="claude", skill="demo", fingerprint=req["package"]["fingerprint"], verdict="passed", summary="x", evidence=["x"], limitations=[])
+            with patch.object(p, "bounded", side_effect=fake_bounded), patch.object(p, "recipe_for", return_value=req["recipe"]), \
+                    patch.object(p.locked_agent, "ask", return_value={"exit": 0, "timeout": False, "tools": False, "answer": json.dumps(data)}):
+                receipt = p.worker(req, self.state)
+            self.assertEqual(len(ran), 1, ran)  # only kit.py
+            if check["kind"] == "adapter":
+                self.assertEqual(receipt["state"], "passed", receipt.get("error"))
+                self.assertEqual((receipt["state"], receipt["verification"]), ("passed", "recipe-checks-and-agent-assessment-native-workflow-not-tried"), receipt.get("error"))
+                self.assertIn("--attended", receipt["not_run"])
+            else:
+                self.assertEqual((receipt["state"], receipt["error"]), ("failed", "A check may not start an agent itself"))
+
+    def test_the_native_probe_refuses_without_a_person(self):
+        script = Path(p.__file__).with_name("verify_thread_handoff.py")
+        r = subprocess.run([sys.executable, "-B", str(script), "--host", "x", "--agent", "claude", "--evidence", str(self.root), "--executable", "/usr/bin/false"], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Not without a person", r.stderr)
 
     def test_nightly_auto_discovers_newly_installed_agy_and_persists_to_local_json(self):
         request, calls = self.publish("m1/claude"), []

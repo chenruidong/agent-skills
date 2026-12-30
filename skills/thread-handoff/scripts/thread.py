@@ -5,16 +5,22 @@ Usage:
   thread.py where                                  show the resolved store, project and host (diagnostics)
   thread.py new "Short title" [--slug s]           create a thread (prints its id)
   thread.py list [--json] [--all]                  threads with status / updated / next action
-  thread.py show <thread> [--log N] [--json]       merged view: plan, current state, log (read this to RESUME)
+  thread.py show <thread> [--log N] [--requests N] [--json]
+                                                   merged view: plan, current state, log (read this to RESUME);
+                                                   --requests N also prints the user's last N prompts
   thread.py log <thread> [--kind handoff]  < body  publish this turn's entry (stdin: bullets, optional "## Current state")
   thread.py plan <thread> < plan.md                publish a new full plan snapshot (latest wins)
   thread.py status <thread> active|parked|done     publish a status entry
+  thread.py summarize <thread> <id>  < summary     file the summary of a prompt over 20,000 characters
   thread.py stamp                                  print a stamp heading and repo-state line
   thread.py link <project> [--repo PATH]           point a clone's .threads at projects/<project>/threads
+  thread.py bind <project> [--dir PATH]            give one plain folder a project (never home, ~/code or projects/)
+  thread.py --root <repo> new "Short title"        start a repo's thread from another folder (such as ~/code)
   thread.py wait-handoff <thread> --after UTC [--timeout S]
 
-The store is never edited by hand: every write is a new file under <thread>/entries/, named with this
-machine's host tag; nothing is ever rewritten. See SKILL.md.
+The store is never edited by hand: every write is a new file under <thread>/entries/ (or requests/), named
+with this machine's host tag; nothing is ever rewritten. log/new/plan/status also file this session's spooled
+user prompts verbatim under <thread>/requests/. See SKILL.md.
 """
 from __future__ import annotations
 
@@ -33,13 +39,13 @@ TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 
 
 def _record_session_publish(store_path: Path, thread_id: str, entry_path: Path) -> None:
-    """Record a host-local per-session publication marker so concurrent chats cannot satisfy each other's Stop gate."""
-    sid = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-           or os.environ.get("CLAUDE_CODE_SESSION_ID")
-           or os.environ.get("CODEX_THREAD_ID")
-           or os.environ.get("CODEX_SESSION_ID"))
-    if not sid:
+    """Record a host-local per-session publication marker so concurrent chats cannot satisfy each other's Stop gate.
+    A nested run (two clients' ids) records nothing, so it cannot rebind the chat that launched it; its own Stop
+    hook recognises the entry by the ids in it."""
+    sessions = ts.env_sessions()
+    if len(sessions) != 1:
         return
+    sid = next(iter(sessions.values()))
     try:
         cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "thread-handoff"
         cache.mkdir(parents=True, exist_ok=True)
@@ -57,6 +63,73 @@ def _record_session_publish(store_path: Path, thread_id: str, entry_path: Path) 
         os.replace(str(tmp), str(dst))
     except OSError:
         pass
+
+
+def _filing_session(quiet: bool = False) -> str | None:
+    """The session whose spooled prompts this run may file. A nested run (an agent launched by another agent sees
+    two clients' session ids) files nothing: the outer session files its user's prompts itself."""
+    sessions = ts.env_sessions()
+    if len(sessions) == 1:
+        return next(iter(sessions.values()))
+    if not sessions and not quiet and ts.detect_agent() != "agent":
+        print("thread-handoff: no agent session id in the environment, so this session's prompts were not filed.",
+              file=sys.stderr)
+    return None
+
+
+def _pending_big(sid: str | None, local_only: bool) -> list:
+    return [m["id"] for m, _ in ts.spool_files(sid, local_only) if m["big"]] if sid else []
+
+
+def _file_requests(st: ts.Store, th: ts.Thread, host: str, agent: str) -> list:
+    """File this session's pending prompts (oldest first) under th/requests/; return their ids. Prompts over the
+    limit wait for `summarize`. Prompts typed in a personal (local-only) project are never filed into a shared
+    store, nor shared ones into a personal store. A failure never blocks the caller's entry: the spool file
+    stays for the next write."""
+    sid = _filing_session()
+    if not sid:
+        return []
+    other = len(ts.spool_files(sid, not st.local_only))
+    if other:
+        kind = "shared (work)" if st.local_only else "personal (iCloud)"
+        print(f"thread-handoff: {other} prompt(s) typed in a {kind} project stay in the spool; they are filed only "
+              f"by a thread of that kind.", file=sys.stderr)
+    filed = []
+    for m, p in ts.spool_files(sid, st.local_only):
+        if m["big"]:
+            continue
+        try:
+            rec = ts.read_spool(p)
+        except FileNotFoundError:
+            continue                                     # a concurrent run filed it
+        except (OSError, ValueError) as exc:
+            print(f"thread-handoff: unreadable spool file {p}: {exc}; set aside as .bad-{p.name}", file=sys.stderr)
+            try:
+                os.replace(str(p), str(p.with_name(".bad-" + p.name)))
+            except OSError:
+                pass
+            continue
+        try:
+            kind = th.file_prompt(rec, host, agent)
+        except (OSError, ValueError, ts.StoreError) as exc:
+            print(f"thread-handoff: could not file request {rec['id']}: {exc} (kept for the next write)", file=sys.stderr)
+            continue
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"thread-handoff: filed request {rec['id']} but could not remove {p}: {exc}", file=sys.stderr)
+        if kind == "request":
+            filed.append(rec["id"])
+    return filed
+
+
+def _req_meta(ids: list, extra: dict | None = None) -> dict | None:
+    meta = dict(extra or {})
+    if ids:
+        meta["requests"] = " ".join(ids)
+    return meta or None
 
 
 def store_or_die(args) -> ts.Store:
@@ -81,6 +154,13 @@ def writer(args) -> tuple[ts.Store, str, str]:
     return st, host, (getattr(args, "agent", None) or ts.detect_agent())
 
 
+def locate(st: ts.Store, ref: str) -> tuple[ts.Store, ts.Thread]:
+    try:
+        return ts.find_thread(st, ref)
+    except ts.StoreError as exc:
+        sys.exit(f"thread-handoff: {exc}")
+
+
 def read_stdin() -> str:
     if sys.stdin.isatty():
         sys.exit("thread-handoff: pipe the entry text on stdin (e.g. a heredoc)")
@@ -95,6 +175,8 @@ def cmd_where(args):
         print(f"dropbox root: {ts.dropbox_root()}")
         print(f"store root:   {ts.store_root()}")
         print(f"store:        {st}" if st else "store:        none here")
+        for m in ts.ignored_markers(Path(args.root or Path.cwd()).resolve(), ts.store_root()):
+            print(f"ignored:      {m} ({m.read_text(encoding='utf-8').strip()}): this folder holds many projects")
     except ts.StoreError as exc:
         print(f"STORE PROBLEM: {exc}")
         sys.exit(2)
@@ -105,14 +187,22 @@ def cmd_new(args):
     slug = args.slug or (re.sub(r"[^a-z0-9]+", "-", args.title.lower()).strip("-")[:40].rstrip("-") or "thread")
     th = st.new_thread(args.title, slug, host, agent)
     tpl = (TEMPLATES / "plan.md").read_text(encoding="utf-8")
-    stamp, rs = ts.stamp_line(agent)
+    stamp, rs = ts.stamp_line(agent, Path(args.root) if args.root else None)
     tpl = tpl.replace("{{title}}", args.title).replace("{{id}}", th.id).replace("{{datetime}}", ts.local_now()) \
              .replace("{{agent}}", agent).replace("{{machine}}", ts.machine_name()).replace("{{project}}", st.project) \
              .replace("{{branch}}", rs["branch"])
     th.write_entry("plan", tpl, host, agent)
-    p_log = th.write_entry("log", f"{stamp}\n- Thread created.\n", host, agent)
+    ids = _file_requests(st, th, host, agent)
+    p_log = th.write_entry("log", f"{stamp}\n- Thread created.\n", host, agent, _req_meta(ids))
     _record_session_publish(st.path, th.id, p_log)
     print(f"created thread: {th.id}\n  path: {th.path}\n  project: {st.project}")
+    repo = ts.main_worktree_root(Path(args.root) if args.root else Path.cwd())
+    if st.via == "repo" and repo is not None and ts.code_root() in repo.parents:
+        try:                             # pins the project even if the repo is renamed or gets a remote later
+            link_clone(repo, st.path)
+            print(f"  linked: {repo / '.threads'}")
+        except OSError as exc:           # e.g. a sandbox; the name still resolves to the same project
+            print(f"thread-handoff: could not link {repo / '.threads'}: {exc}", file=sys.stderr)
     print(f"next: write the real plan with `thread.py plan {th.id} <<'EOF' … EOF` (Goal, Context, Approach, Steps), "
           f"and end every turn with `thread.py log {th.id} <<'EOF' … EOF`.")
 
@@ -144,11 +234,22 @@ def cmd_list(args):
 
 def cmd_show(args):
     st = store_or_die(args)
+    st, th = locate(st, args.thread)
     try:
-        v = st.find(args.thread).view()
+        v = th.view()
     except ts.StoreError as exc:
         sys.exit(str(exc))
+    reqs = th.requests()
+    shown = reqs[-args.requests:] if args.requests > 0 else []
+    autos = th.automated()
     if args.json:
+        v["requests_count"], v["automated_count"] = len(reqs), len(autos)
+        if args.automated > 0:
+            v["automated"] = [{k: r[k] for k in ("id", "utc", "local", "host", "agent", "source", "chars", "file", "body")}
+                              for r in autos[-args.automated:]]
+        if shown:
+            v["requests"] = [{k: r[k] for k in ("id", "utc", "local", "host", "agent", "mode", "chars", "file", "body")}
+                             for r in shown]
         print(json.dumps(v, indent=2, ensure_ascii=False))
         return
     print(f"# {v['title']}   [{v['status']}]   {v['id']}\n{v['path']}\n")
@@ -164,6 +265,21 @@ def cmd_show(args):
             print(f"- {b}")
     if v["skipped"]:
         print("\n(skipped entries: " + "; ".join(v["skipped"]) + ")")
+    if reqs and not shown:
+        print(f"\n({len(reqs)} user request(s) recorded; `--requests 5` prints the latest)")
+    if shown:
+        print(f"\n## Requests (last {len(shown)} of {len(reqs)})")
+        for r in shown:
+            label = {"summary": "summary of ", "cited": "cited in a relay, "}.get(r["mode"], "")
+            print(f"### {r['local'] or r['utc']} · {r['agent']} · {r['host']} · {label}{r['chars']} chars · {r['id']}")
+            sys.stdout.write(r["body"] if r["body"].endswith("\n") else r["body"] + "\n")
+    if autos and args.automated <= 0:
+        print(f"\n({len(autos)} automated message(s) recorded apart, not from the user; `--automated 5` prints the latest)")
+    if args.automated > 0:
+        print(f"\n## Automated messages, not from the user (last {min(args.automated, len(autos))} of {len(autos)})")
+        for r in autos[-args.automated:]:
+            print(f"### {r['local'] or r['utc']} · AUTOMATED: {r['source']} · {r['host']} · {r['chars']} chars · {r['id']}")
+            sys.stdout.write(r["body"] if r["body"].endswith("\n") else r["body"] + "\n")
 
 
 def normalize_log(body: str, agent: str) -> str:
@@ -184,30 +300,72 @@ def normalize_log(body: str, agent: str) -> str:
 
 def cmd_log(args):
     st, host, agent = writer(args)
-    th = st.find(args.thread)
-    p = th.write_entry(args.kind, normalize_log(read_stdin(), agent), host, agent)
+    st, th = locate(st, args.thread)
+    body = normalize_log(read_stdin(), agent)
+    sid = _filing_session(quiet=True)
+    big = _pending_big(sid, st.local_only)
+    if big:
+        sys.exit(f"thread-handoff: request(s) {', '.join(big)} are over {ts.REQUEST_LIMIT:,} characters and need a "
+                 f"summary first; nothing was written. For each run\n"
+                 f"  thread.py summarize {th.id} <id> <<'EOF'\n"
+                 f"  <objective, constraints, decisions, requested deliverables>\n  EOF\n"
+                 f"The full text is in {ts.spool_dir(sid)}. Then publish this log again.")
+    ids = _file_requests(st, th, host, agent)
+    p = th.write_entry(args.kind, body, host, agent, _req_meta(ids))
     _record_session_publish(st.path, th.id, p)
     print(f"published {p}")
+    if ids:
+        print(f"filed {len(ids)} user request(s): {' '.join(ids)}")
 
 
 def cmd_plan(args):
     st, host, agent = writer(args)
-    th = st.find(args.thread)
+    st, th = locate(st, args.thread)
     text = read_stdin()
     if not text.lstrip().startswith("# "):
         sys.exit("thread-handoff: a plan snapshot starts with '# Title' and contains the whole plan (latest wins)")
-    p = th.write_entry("plan", text, host, agent)
+    ids = _file_requests(st, th, host, agent)
+    p = th.write_entry("plan", text, host, agent, _req_meta(ids))
     _record_session_publish(st.path, th.id, p)
     print(f"published {p}")
 
 
 def cmd_status(args):
     st, host, agent = writer(args)
-    th = st.find(args.thread)
+    st, th = locate(st, args.thread)
     stamp, _ = ts.stamp_line(agent)
-    p = th.write_entry("status", f"{stamp}\n- Status → {args.value}.\n", host, agent, {"status": args.value})
+    ids = _file_requests(st, th, host, agent)
+    p = th.write_entry("status", f"{stamp}\n- Status → {args.value}.\n", host, agent, _req_meta(ids, {"status": args.value}))
     _record_session_publish(st.path, th.id, p)
     print(f"{th.id}: status → {args.value}  ({p.name})")
+
+
+def cmd_summarize(args):
+    st, host, agent = writer(args)
+    st, th = locate(st, args.thread)
+    summary = read_stdin()
+    if not summary.strip():
+        sys.exit("thread-handoff: pipe the summary on stdin (objective, constraints, decisions, requested deliverables)")
+    sid = _filing_session(quiet=True)
+    if not sid:
+        sys.exit("thread-handoff: cannot tell which session's request this is (need exactly one agent session id "
+                 "in the environment)")
+    hits = [p for m, p in ts.spool_files(sid, st.local_only) if m["id"] == args.id]
+    if not hits:
+        if any(m["id"] == args.id for m, _ in ts.spool_files(sid)):
+            sys.exit(f"thread-handoff: request {args.id} was typed in a {'shared' if st.local_only else 'personal'} "
+                     "project; summarize it into a thread of that kind")
+        sys.exit(f"thread-handoff: no pending request {args.id} for this session (already filed, or another session's)")
+    try:
+        rec = ts.read_spool(hits[0])
+    except (OSError, ValueError) as exc:
+        sys.exit(f"thread-handoff: cannot read {hits[0]}: {exc}")
+    if rec["chars"] <= ts.REQUEST_LIMIT:
+        sys.exit(f"thread-handoff: request {args.id} is {rec['chars']} characters; it is filed verbatim by the next "
+                 "log/plan/status, so it needs no summary")
+    out = th.write_request(rec, host, agent, mode="summary", body=summary.rstrip("\n") + "\n")
+    os.unlink(hits[0])
+    print(f"filed summary of request {args.id} ({rec['chars']} chars) -> {out}")
 
 
 def cmd_stamp(args):
@@ -215,6 +373,17 @@ def cmd_stamp(args):
     stamp, rs = ts.stamp_line(agent)
     print(stamp)
     print(f"- Repo state: `{rs['branch']}` @ `{rs['sha']}` · uncommitted: {rs['dirty']}")
+
+
+def link_clone(repo: Path, target: Path) -> None:
+    """Ignore `.threads` in this clone, then make the link."""
+    excl = repo / ".git" / "info" / "exclude"
+    lines = excl.read_text(encoding="utf-8").splitlines() if excl.exists() else []
+    if "/.threads" not in lines:
+        excl.parent.mkdir(exist_ok=True)
+        with excl.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(("\n" if lines and lines[-1] else "") + "/.threads\n")
+    ts.make_link(target, repo / ".threads")
 
 
 def cmd_link(args):
@@ -241,12 +410,7 @@ def cmd_link(args):
             sys.exit(f"{link} -> {link.resolve()}; pass --relink to repoint it")
     elif link.exists():
         sys.exit(f"thread-handoff: {link} is a real file/directory; move it aside first (never delete records)")
-    ts.make_link(target, link)
-    excl = repo / ".git" / "info" / "exclude"
-    lines = excl.read_text(encoding="utf-8").splitlines() if excl.exists() else []
-    if "/.threads" not in lines:
-        with excl.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(("\n" if lines and lines[-1] else "") + "/.threads\n")
+    link_clone(repo, target)
     print(f"linked {link} -> {target}")
 
 
@@ -260,6 +424,10 @@ def cmd_bind(args):
         sys.exit("thread-handoff: cannot find the store root (Dropbox, or THREAD_STORE_ROOT)")
     if ts.main_worktree_root(folder) is not None:
         sys.exit(f"thread-handoff: {folder} is inside a git clone; run `thread.py link {args.project}` there")
+    if ts.is_container(folder, root):
+        sys.exit(f"thread-handoff: {folder} holds many projects; a marker here would send every repo and folder below "
+                 f"it to {args.project!r}. Start the thread in the repo instead: `thread.py --root <repo> new \"title\"` "
+                 f"(each repo in ~/code has its own project). Work that belongs to no repo goes to `{ts.SCRATCH_PROJECT}`.")
     if ts.project_from_path(folder, root):
         sys.exit(f"thread-handoff: {folder} is under projects/<project>/ and already belongs to that project")
     target = root / "projects" / args.project / "threads"
@@ -278,7 +446,7 @@ def cmd_bind(args):
 
 def cmd_wait_handoff(args):
     st = store_or_die(args)
-    th = st.find(args.thread)
+    st, th = locate(st, args.thread)
     deadline = time.time() + args.timeout
     while time.time() < deadline:
         good, _ = th.entry_files()
@@ -297,10 +465,12 @@ def main(argv=None):
     s = sub.add_parser("where"); s.set_defaults(fn=cmd_where)
     s = sub.add_parser("new"); s.add_argument("title"); s.add_argument("--slug"); s.add_argument("--agent"); s.set_defaults(fn=cmd_new)
     s = sub.add_parser("list"); s.add_argument("--json", action="store_true"); s.add_argument("--all", action="store_true"); s.set_defaults(fn=cmd_list)
-    s = sub.add_parser("show"); s.add_argument("thread"); s.add_argument("--log", type=int, default=5); s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("show"); s.add_argument("thread"); s.add_argument("--log", type=int, default=5); s.add_argument("--requests", type=int, default=0); s.add_argument("--automated", type=int, default=0)
+    s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_show)
     s = sub.add_parser("log"); s.add_argument("thread"); s.add_argument("--kind", choices=["log", "handoff"], default="log"); s.add_argument("--agent"); s.set_defaults(fn=cmd_log)
     s = sub.add_parser("plan"); s.add_argument("thread"); s.add_argument("--agent"); s.set_defaults(fn=cmd_plan)
     s = sub.add_parser("status"); s.add_argument("thread"); s.add_argument("value", choices=list(ts.STATUSES)); s.add_argument("--agent"); s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("summarize"); s.add_argument("thread"); s.add_argument("id"); s.add_argument("--agent"); s.set_defaults(fn=cmd_summarize)
     s = sub.add_parser("stamp"); s.add_argument("slug", nargs="?"); s.add_argument("--agent"); s.set_defaults(fn=cmd_stamp)
     s = sub.add_parser("link"); s.add_argument("project"); s.add_argument("--repo"); s.add_argument("--relink", action="store_true"); s.set_defaults(fn=cmd_link)
     s = sub.add_parser("bind"); s.add_argument("project"); s.add_argument("--dir"); s.add_argument("--rebind", action="store_true"); s.set_defaults(fn=cmd_bind)

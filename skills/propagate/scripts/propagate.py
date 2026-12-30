@@ -4,8 +4,7 @@
 No SSH and no remote control. A tested skill is published as a pinned request in the shared
 Dropbox kit (<kit>/rollouts/requests/). Each Mac runs `nightly` from its own LaunchAgent at 03:00:
 for the latest request per skill it checks that Dropbox has delivered exactly the pinned files,
-installs only that skill with kit.py, runs the reviewed recipe checks and a read-only headless
-assessment for each agent on that Mac, and writes a receipt (<kit>/rollouts/receipts/<id>/) and a
+installs only that skill with kit.py, runs the reviewed recipe checks and an assessment without tools, in a sandbox (locked_agent.py), by each agent on that Mac, and writes a receipt (<kit>/rollouts/receipts/<id>/) and a
 heartbeat (<kit>/rollouts/hosts/<tag>.json). Every file in the store has one writer.
 A retire request instead uninstalls a skill that kit.py lists in RETIRED (`kit.py --retire SKILL
 --apply`) and checks that no agent on the Mac still sees it.
@@ -13,8 +12,9 @@ A retire request instead uninstalls a skill that kit.py lists in RETIRED (`kit.p
   propagate.py publish SKILL --source TAG/AGENT --tested "what actually passed"
   propagate.py retire SKILL --tested "what actually passed"           uninstall it on every Mac
   propagate.py status [SKILL] [--all]
+  propagate.py differences [SKILL]                                    installed skills that differ from the published ones
   propagate.py nightly [--only SKILL] [--retry-failed] [--dry-run]     (what 03:00 runs)
-  propagate.py schedule install|uninstall|status [--hour 3 --minute 0] [--kit PATH] [--codex PATH] [--claude PATH] [--antigravity PATH]
+  propagate.py schedule install|uninstall|status [--hour 3 --minute 0] [--kit PATH] [--codex PATH] [--claude PATH] [--antigravity PATH] [--claude-token FILE]
   propagate.py last                                                    the latest nightly block of the log
 
 Recipes are reviewed Python checks in the selected skill. Agent assessment is read-only; fixes
@@ -37,7 +37,13 @@ import sys
 import time
 import uuid
 
-VERSION = "2.2.0"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import locked_agent  # noqa: E402
+
+# Read by programs that start this one unattended: this line, exactly.
+AGENTS_RUN_LOCKED = 1
+
+VERSION = "2.4.1"
 AGENTS = ("codex", "claude", "antigravity")
 AGENT_BINS = {"codex": "codex", "claude": "claude", "antigravity": "agy"}
 IGNORE = {"__pycache__", ".pytest_cache", ".DS_Store"}
@@ -127,7 +133,7 @@ def recipe_for(kit, skill):
                               "args": ["--host", "{host}", "--agent", "{agent}",
                                        "--evidence", "{evidence}", "--executable", "{executable}"],
                               "timeout": 360}],
-                  "instructions": "Require the disposable native Git lifecycle probe to pass: startup fast-forward, named-file checkpoint to a local bare remote, released ownership, and native hooks/thread log. Review agent compatibility; no production repository or remote is used by the probe."}
+                  "instructions": "Require the unit tests to pass and review agent compatibility. The native workflow probe is not run at night, because it starts an agent that cannot be locked in; its missing result is expected and is no reason to block. Name it as a limitation."}
     elif (root / "tests").is_dir():
         recipe = {"checks": [{"kind": "unittest", "path": "tests", "timeout": 180}],
                   "instructions": "Review the skill instructions and host-local unit test results for this agent."}
@@ -244,77 +250,16 @@ def discovery_path(agent, skill):
     raise ValueError("Unknown agent: " + str(agent))
 
 
-def agent_argv(agent, executable, directory, prompt=None):
-    if agent == "codex":
-        argv = [executable, "exec", "--json", "--sandbox", "read-only", "-c", 'approval_policy="never"',
-                "--disable", "shell_tool", "--disable", "multi_agent", "-c", "mcp_servers={}",
-                "--skip-git-repo-check", "--output-schema", str(directory / "schema.json"),
-                "--output-last-message", str(directory / "assessment.json"), "-"]
-        # Config layering can merge tables. Explicitly disable each configured
-        # server as well as supplying an empty override; never print config values.
-        config = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "config.toml"
-        if config.exists():
-            names = set(re.findall(r'^\[mcp_servers\.([A-Za-z0-9_-]+)\]\s*$', config.read_text(), re.M))
-            names.update(re.findall(r'^\[mcp_servers\."([^"]+)"\]\s*$', config.read_text(), re.M))
-            for name in sorted(names):
-                argv[2:2] = ["-c", "mcp_servers." + json.dumps(name) + ".enabled=false"]
-        return argv
-    if agent == "claude":
-        return [executable, "-p", "--output-format", "json", "--json-schema", json.dumps(response_schema()),
-                "--tools", "Read", "--allowedTools", "Read", "--permission-mode", "dontAsk",
-                "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
-    if agent == "antigravity":
-        # Verified via Probe P10 (agy 1.5.16): omit --mode plan when --disable-slash-commands is set;
-        # hard-deny shell, writes, MCP, and URL access via disposable --settings; pass prompt to -p.
-        deny_settings = directory / "agy_deny.json"
-        save(deny_settings, {
-            "permissions": {
-                "deny": ["command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]
-            }
-        })
-        return [executable, "--sandbox", "--disable-slash-commands",
-                "--add-dir", str(Path.home() / ".agents/skills"),
-                "--settings", str(deny_settings),
-                "--output-format", "stream-json",
-                "--json-schema", str(directory / "schema.json"),
-                "--print-timeout", "180s",
-                "-p", prompt if prompt is not None else ""]
-    raise ValueError("Unknown agent: " + str(agent))
-
-
-def assessment(agent, execution, directory):
+def assessment(agent, execution):
+    require(agent in AGENTS, "Unknown agent: " + str(agent))
+    require(not execution.get("signed_out"), "Claude's sign-in was refused or has expired")
     require(execution["exit"] == 0 and not execution["timeout"], "Native agent failed or timed out")
-    if agent == "codex":
-        result = read(directory / "assessment.json")
-        events = [json.loads(line) for line in execution["stdout"].splitlines() if line.strip()]
-        require(any(e.get("type") == "turn.completed" for e in events), "No completed Codex turn")
-        require(not any(e.get("item", {}).get("type") in
-                        ("command_execution", "mcp_tool_call", "collab_tool_call") for e in events),
-                "Unexpected tool use during packet assessment")
-    elif agent == "claude":
-        raw = json.loads(execution["stdout"])
-        require(not raw.get("is_error") and not raw.get("permission_denials"), "Claude error or denied tool action")
-        result = raw.get("structured_output")
-    elif agent == "antigravity":
-        events = [json.loads(line) for line in execution["stdout"].splitlines() if line.strip()]
-        require(events, "Empty Antigravity stream-json output")
-        allowed_tools = {"view_file", "read_file"}
-        final = None
-        for e in events:
-            if e.get("event") == "step_update":
-                su = e.get("step_update") or {}
-                require(su.get("state") != "ERROR", "Antigravity tool or step error during packet assessment")
-                if su.get("step_type") == "tool":
-                    tname = su.get("tool_name") or (su.get("tool_info") or {}).get("name") or ""
-                    require(tname in allowed_tools, "Unexpected tool use during packet assessment: " + str(tname))
-            elif e.get("event") == "result":
-                final = e.get("result") or {}
-        require(isinstance(final, dict) and final.get("status") == "SUCCESS",
-                "Antigravity run did not finish with SUCCESS")
-        require(not final.get("denied_actions"), "Antigravity denied tool action during assessment")
-        result = final.get("structured_output")
-    else:
-        raise ValueError("Unknown agent: " + str(agent))
+    require(not execution["tools"], "Unexpected tool use during packet assessment")
+    text = execution["answer"]
+    try:
+        result = json.loads(text[text.index("{"):text.rindex("}") + 1])
+    except ValueError:
+        raise ValueError("Missing or invalid structured assessment")
     schema = response_schema()["properties"]
     require(isinstance(result, dict) and set(result) == set(schema), "Missing or invalid structured assessment")
     require(all(isinstance(result[k], str) for k in
@@ -479,15 +424,15 @@ def worker(request, state=None):
             install_only = (request["agent"] == "antigravity" and not executable)
             checks = []
             for index, check in enumerate(request["recipe"]["checks"]):
-                if install_only and check["kind"] == "adapter":
+                if check["kind"] == "adapter":  # it starts an agent with the person's own hooks and with commands: that cannot be locked, so never unattended
+                    result["not_run"] = "the native workflow probe; it only runs when a person starts it: verify_thread_handoff.py --attended"
                     continue
-                check_root = Path(__file__).resolve().parents[1] if check["kind"] == "adapter" else installed
-                p = inside(check_root, check["path"])
+                p = inside(installed, check["path"])
                 if check["kind"] == "unittest":
                     argv = [sys.executable, "-m", "unittest", "discover", "-s", str(p), "-p", "test_*.py", "-v"]
                 else:
-                    replacements = {"{agent}": request["agent"], "{host}": machine["tag"], "{evidence}": str(directory),
-                                    "{executable}": executable}
+                    replacements = {"{agent}": request["agent"], "{host}": machine["tag"], "{evidence}": str(directory)}
+                    require(not {"{executable}", "--attended"} & set(check.get("args", [])), "A check may not start an agent itself")
                     argv = [sys.executable, str(p)] + [replacements.get(a, a) for a in check.get("args", [])]
                 outcome = bounded(argv, installed, check.get("timeout", 180), env=env)
                 save(directory / ("check-%02d.json" % index), outcome)
@@ -504,35 +449,34 @@ def worker(request, state=None):
                               verification="installed-and-recipe-checked-no-agy-cli",
                               note="Antigravity CLI (agy) is not installed on this Mac; installed and checked, native assessment skipped.")
             else:
-                save(directory / "schema.json", response_schema())
+                schema = json.dumps(response_schema())
                 prompt = ("You are performing one authorized narrow compatibility verification, not a coding task. "
                           "The parent command owns installation, tests and handoff records. This scratch packet has no repository/thread store. "
                           "Assess only this selected installed skill for this host and agent. Do not repair files, run commands, "
                           "use MCP, delegate, start services, change auth, or propagate further. Tests below were run by the host worker. "
+                          "The host worker already verified that discovery_link resolves to installed and matches the pinned kit tree; "
+                          "the supplied SKILL.md and check output are self-contained, and you have no tools. "
                           "Read the supplied instructions and evidence, identifying real incompatibilities. Return passed only if "
                           "the requested checks and instructions support compatibility; return blocked if evidence is insufficient. "
                           "Describe limits: this assessment does not prove untested skill behavior, hooks or jobs. "
-                          "Do not require other hosts to have verified this rollout already.\n" +
+                          "Do not require other hosts to have verified this rollout already. "
+                          "Answer with one JSON object and nothing else, by this schema: " + schema + "\n" +
                           json.dumps({"host": machine["id"], "agent": request["agent"], "skill": request["skill"],
-                                      "fingerprint": request["package"]["fingerprint"], "installed": str(discovery),
+                                      "fingerprint": request["package"]["fingerprint"],
+                                      "installed": str(installed),
+                                      "discovery_link": str(discovery),
                                       "source_tested": request["tested"], "recipe": request["recipe"], "checks": checks}, indent=2) +
                           "\nInstalled SKILL.md:\n" + (installed / "SKILL.md").read_text(encoding="utf-8"))
                 (directory / "prompt.txt").write_text(prompt, encoding="utf-8")
-                agent_env = dict(env)
-                if request["agent"] == "antigravity":
-                    # Verified via Probe P10c: global plugin hooks fire during `agy -p`; disable them for clean assessment.
-                    agent_env.update(THREAD_HANDOFF_DISABLE="1", CLUSTER_JOBS_DISABLE="1", FASTITER_DISABLE="1")
-                argv = agent_argv(request["agent"], executable, directory, prompt=prompt)
-                execution = bounded(argv, directory, 240,
-                                    stdin=None if request["agent"] == "antigravity" else prompt, env=agent_env)
+                execution = locked_agent.ask(request["agent"], executable, prompt, 240)  # no tools, no settings of the person's, all of it in a sandbox
                 save(directory / "native.json", execution)
-                review = assessment(request["agent"], execution, directory)
+                review = assessment(request["agent"], execution)
                 for key in ("host", "agent", "skill", "fingerprint"):
                     require(review[key] == result[key], "Assessment identity mismatch: " + key)
                 require(package(kit, request["skill"]) == request["package"] and
                         tree(installed) == tree(kit / "skills" / request["skill"]), "Version changed during verification")
                 result.update(state="passed", assessment=review, checks=len(checks),
-                              verification="recipe-checks-and-native-agent-assessment")
+                              verification="recipe-checks-and-agent-assessment" + ("-native-workflow-not-tried" if "not_run" in result else ""))
         except Exception as error:
             result["error"] = str(error)
         save(receipt, result)
@@ -686,6 +630,68 @@ def interrupted(state, rid, agent):
     return found
 
 
+def changed(a, b):
+    """The files in which two versions of a skill differ, as short text."""
+    names = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+    return ", ".join(names[:4]) + (" and %d more" % (len(names) - 4) if len(names) > 4 else "")
+
+
+def differences(kit, only=None):
+    """[(skill, what is not as published on this Mac)]. Reads and reports only.
+
+    An installed copy is compared with the published version, or with the kit's source if the skill was never published.
+    A skill that is linked to the kit has no copy of its own: an unpublished edit of the source is live there at once."""
+    folder, newest, out = Path(kit) / "skills", latest(requests(kit)), []
+    for name in sorted({x.parent.name for x in folder.glob("*/SKILL.md")} | set(newest)):
+        request = newest.get(name)
+        if (only and name not in only) or not NAME.fullmatch(name):
+            continue
+        if request and request.get("kind") == "retire":
+            left = []
+            for agent in AGENTS:
+                try:
+                    if [x for x in leftovers(name, agent) if not x.startswith("unreadable ")]:
+                        left.append(agent)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass                                # settings that cannot be read do not show that it is still here
+            if left:
+                out.append((name, "for " + "/".join(left) + ", it was retired but is still installed here"))
+            continue
+        try:
+            prefix = "skills/" + name + "/"
+            published = {k[len(prefix):]: v for k, v in request["package"]["files"].items() if k.startswith(prefix)} if request else None
+            source = tree(folder / name)
+            edited = published is not None and source != published
+            if edited:
+                out.append((name, "the kit's source is not the published version (edited since, or still syncing): " + changed(source, published)))
+            places = {}
+            for agent in AGENTS:
+                path = discovery_path(agent, name)
+                if path.exists():                       # also for an agent that the kit no longer enables
+                    places.setdefault(path.resolve(), []).append(agent)
+                elif path.is_symlink():
+                    out.append((name, "for %s, the link to it leads nowhere" % agent))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            out.append((name, "could not be compared: " + str(error)[:200]))
+            continue
+        for place, agents in places.items():
+            who = "for " + "/".join(agents) + ", "
+            try:
+                if place == (folder / name).resolve():
+                    if edited:
+                        out.append((name, who + "it is linked to the kit, so the unpublished source is in use here"))
+                    continue
+                here = tree(place)
+                if published is None and here != source:
+                    out.append((name, who + "the installed copy differs from the kit's source, which was never published: " + changed(here, source)))
+                elif published is not None and here != published:
+                    out.append((name, who + "the installed copy is not the published version%s: %s" % (
+                        ", but the same as the kit's source" if here == source else "", changed(here, published))))
+            except (OSError, ValueError) as error:
+                out.append((name, who + "could not be compared: " + str(error)[:200]))
+    return out
+
+
 def nightly(kit, local, state=DEFAULT_STATE, only=None, retry_failed=False, dry_run=False, run=None, say=print,
             auto_discover=False, local_path=None):
     """Verify every pending rollout for each agent on this Mac. Returns False if anything failed."""
@@ -778,6 +784,13 @@ def nightly(kit, local, state=DEFAULT_STATE, only=None, retry_failed=False, dry_
                     ok = ok and receipt["state"] in ("passed", "installed-unassessed", "retired")
                 say("%s %s: %s" % (skill, pair, outcome))
                 beat["results"].append({"id": request["id"], "skill": skill, "agent": agent, "outcome": outcome})
+        try:
+            found = differences(kit)                # all skills, after the installs, so what they fixed is not named
+        except Exception as error:                  # a report must never fail the rollout
+            found = [("all", "could not be compared: " + str(error)[:200])]
+        beat["differences"] = [{"skill": name, "what": what} for name, what in found]
+        for name, what in found:
+            say("differs: %s: %s" % (name, what))
         beat["finished"] = stamp()
         if not dry_run:
             save(store(kit) / "hosts" / (tag + ".json"), beat)
@@ -839,6 +852,9 @@ def status(kit, skill=None, show_all=False, say=print):
         else:
             note = "last nightly run %s" % last[:16]
         say("  %-10s %s; schedule %s" % (tag, note, beat.get("schedule") or "none"))
+        for d in beat.get("differences") or []:
+            if not skill or d["skill"] in (skill, "all"):
+                say("             differs: %s: %s" % (d["skill"], d["what"]))
 
 
 # ------------------------------------------------------------------ the nightly LaunchAgent
@@ -911,6 +927,10 @@ def schedule(args, say=print):
         require(script.is_file(), "No propagate.py in the kit: " + str(script))
         agents = {a: find_agent(a, getattr(args, a)) for a in AGENTS}
         python = args.python or sys.executable
+        if getattr(args, "claude_token", None):  # only its place is kept
+            place = os.path.abspath(os.path.expanduser(args.claude_token))
+            locked_agent.token_in(place)
+            local["claude_token_file"] = place
         local.update(schema=1, kit=str(kit), python=python, agents=agents,
                      schedule="%02d:%02d" % (args.hour, args.minute))
         save(Path(args.local or DEFAULT_LOCAL), local)
@@ -945,6 +965,8 @@ def schedule(args, say=print):
         save(store(kit) / "hosts" / (tag + ".json"), beat)
         for agent in AGENTS:
             say("  %-11s %s" % (agent, agents[agent] or "not found: that agent's pairs are skipped here (--%s PATH)" % agent))
+        if agents["claude"] and not local.get("claude_token_file"):
+            say("  Claude has no sign-in for nightly checks on this Mac (--claude-token FILE)")
     if not plist_path.exists():
         say("%s is not installed (`schedule install`)" % LABEL)
         return 1
@@ -992,6 +1014,8 @@ def main(argv=None):
     s = sub.add_parser("status", help="Every Mac's result for the latest rollout of each skill")
     s.add_argument("skill", nargs="?")
     s.add_argument("--all", action="store_true", help="include superseded rollouts")
+    s = sub.add_parser("differences", help="Skills on this Mac that differ from the published version (reads only)")
+    s.add_argument("skill", nargs="?")
     s = sub.add_parser("nightly", help="Verify pending rollouts for each agent on this Mac (the 03:00 job)")
     s.add_argument("--only", action="append")
     s.add_argument("--retry-failed", action="store_true")
@@ -1004,6 +1028,7 @@ def main(argv=None):
     s.add_argument("--codex")
     s.add_argument("--claude")
     s.add_argument("--antigravity")
+    s.add_argument("--claude-token", help="a file that only you can read, with a token from `claude setup-token`; only its place is kept")
     s.add_argument("--python")
     sub.add_parser("last", help="The latest nightly run in the log")
     for s in sub.choices.values():
@@ -1028,6 +1053,9 @@ def main(argv=None):
                       store(kit) / "requests" / (request["id"] + ".json"), request["skill"]))
         elif args.command == "status":
             status(find_kit(args.kit, local), args.skill, args.all)
+        elif args.command == "differences":
+            found = differences(find_kit(args.kit, local), [args.skill] if args.skill else None)
+            print("\n".join("%s: %s" % d for d in found) or "No differences.")
         elif args.command == "nightly":
             kit = find_kit(args.kit, local)
             print("== skill-propagate nightly %s on %s%s" % (dt.datetime.now().strftime("%Y-%m-%d %H:%M"), host_tag(),

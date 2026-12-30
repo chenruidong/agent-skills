@@ -45,12 +45,12 @@ class SyncBase(unittest.TestCase):
         home = self.tmp / "home"
         home.mkdir()
         os.environ.update({"HOME": str(home), "USERPROFILE": str(home), "DROPBOX_ROOT": str(self.local),
-                           "HOST_TAG": "macmini", "THREAD_HANDOFF_AGENT": "claude-code"})
+                           "HOST_TAG": "workstation", "THREAD_HANDOFF_AGENT": "claude-code"})
         for k in ("THREAD_PROJECT", "THREAD_STORE_ROOT", "THREAD_DEFAULT_PROJECT", "THREAD_HOST_TAG"):
             os.environ.pop(k, None)
         self.mac = ts.Store(self.local / "projects" / "demo" / "threads", "demo", "test")
-        self.th = self.mac.new_thread("Mac work", "mac-work", "macmini", "claude-code")
-        self.th.write_entry("plan", "# Mac work\n", "macmini", "claude-code")
+        self.th = self.mac.new_thread("Mac work", "mac-work", "workstation", "claude-code")
+        self.th.write_entry("plan", "# Mac work\n", "workstation", "claude-code")
 
     def tearDown(self):
         os.environ.clear()
@@ -112,9 +112,23 @@ class TestSync(SyncBase):
         local_th = ts.Thread(self.local / "projects" / "hpc" / "threads" / th.id)
         self.assertEqual(local_th.meta()["created_host"], "hpc")
 
+    def test_requests_go_down_and_hpc_requests_come_up(self):
+        rec = {"id": "0123abcd", "utc": "20261216T120000Z", "ns": 1, "chars": 7, "sha256": "a" * 64,
+               "session": "s", "text": "hello\r\n"}
+        mac_req = self.th.write_request(rec, "workstation", "claude-code")
+        rc, out = self.sync()
+        rel = mac_req.relative_to(self.local).as_posix()
+        self.assertEqual(rc, 0)
+        self.assertEqual((self.remote / rel).read_bytes(), mac_req.read_bytes())
+        hpc_req = self.rthread().write_request(dict(rec, id="89abcdef"), "hpc", "codex")
+        stray = self.rthread().write_request(dict(rec, id="deadbeef"), "workstation", "codex")   # wrong tag on HPC
+        rc, out = self.sync()
+        self.assertEqual((rc, out["up_published"]), (0, [hpc_req.relative_to(self.remote).as_posix()]))
+        self.assertIn(stray.relative_to(self.remote).as_posix(), out["not_uploaded"])
+
     def test_foreign_remote_file_stays_remote(self):
         self.sync()
-        stray = self.rthread().write_entry("log", "- written on hpc under the wrong tag\n", "macmini", "codex")
+        stray = self.rthread().write_entry("log", "- written on hpc under the wrong tag\n", "workstation", "codex")
         rel = stray.relative_to(self.remote).as_posix()
         rc, out = self.sync()
         self.assertEqual(rc, 0)
@@ -126,7 +140,7 @@ class TestSync(SyncBase):
         target = next((self.remote / "projects" / "demo" / "threads" / self.th.id / "entries").iterdir())
         target.write_text("tampered\n", encoding="utf-8")
         up = self.rthread().write_entry("log", "- should not come up yet\n", "hpc", "codex")
-        down = self.th.write_entry("log", "- should not go down yet\n", "macmini", "claude-code")
+        down = self.th.write_entry("log", "- should not go down yet\n", "workstation", "claude-code")
         rc, out = self.sync()
         self.assertEqual((rc, out["result"]), (2, "collision"))
         self.assertEqual(len(out["collisions"]), 1)
@@ -136,7 +150,7 @@ class TestSync(SyncBase):
     def test_exclusions(self):
         threads = self.local / "projects" / "demo" / "threads"
         edir = self.th.path / "entries"
-        (edir / "20261002T000000Z-imac-codex-log (Ruidong Chen's conflicted copy 2026-10-02).md").write_text("x\n")
+        (edir / "20261002T000000Z-imac-codex-log (Alice's conflicted copy 2026-10-02).md").write_text("x\n")
         (edir / ".partial-123-20261002T000001Z-imac-codex-log.md").write_text("x\n")
         (edir / "20261002T000002Z-imac-codex-log.md").write_bytes(b"")
         (threads / "_quarantine").mkdir()

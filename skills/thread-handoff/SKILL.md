@@ -1,8 +1,8 @@
 ---
 name: thread-handoff
-description: "Keep every coding conversation resumable across machines and across agents (Claude Code, Codex, and Antigravity) through append-only thread records: shared Dropbox stores for work projects, repo-local .threads directories for personal iCloud projects. Use when starting any non-trivial task, when the user says resume / continue / pick up / park / done or names a thread, and at the end of every turn to publish a log entry. Also use when the Stop hook reports that no thread entry was published this turn, or when the hook reports a STORE PROBLEM."
+description: "Keep coding sessions resumable across machines and agents (Claude Code, Codex, Antigravity) with append-only `.threads` records (Dropbox for shared work, local `.threads/` for iCloud) and `code_sync.py` Git leases. Use when starting, resuming, parking, finishing, logging turns, or handling Stop-hook / STORE PROBLEM alerts."
 metadata:
-  version: "2.4.0"
+  version: "2.6.0"
   author: "Ruidong Chen"
   license: "MIT"
   inspired_by: "Multi-session agent handoff (.threads / HANDOFF.md) workflows; append-only multi-agent store and cooperative code_sync Git leases are original."
@@ -15,7 +15,7 @@ A **thread** is one line of work. It lives in the project's shared store:
 ```
 <Dropbox>/projects/<project>/threads/<thread-id>/
 ├── thread.json                                     written once when the thread is created
-├── entries/20261002T140322Z-macmini-claude-code-log.md    one file per published entry, never rewritten
+├── entries/20261002T140322Z-workstation-claude-code-log.md    one file per published entry, never rewritten
 ├── entries/…-plan.md / …-status.md / …-handoff.md
 └── plan.legacy.md, progress.legacy.md              frozen v1 history (converted threads only)
 ```
@@ -24,20 +24,28 @@ In a repo clone the store is reached through `.threads`, a link (macOS) or junct
 **main worktree root**. Worktrees use the main worktree's link. Each machine has an explicit host tag in
 `~/.config/thread-handoff/host` (or `HOST_TAG`); every file it writes carries that tag.
 
-**Where a thread goes** (first match wins; `thread.py where` shows which): personal iCloud repo/folder
-(see the exception below) → `THREAD_PROJECT` → the clone's
-`.threads` link → the nearest one-line `.threads-project` marker above the folder → a folder under
-`<Dropbox>/projects/<p>/…` belongs to `<p>` (data folders, a clone's symlinked `output/`) → the host's
-`default-project` (HPC) → the catch-all project `scratch` (Codex task folders, app scratch workspaces, `~`).
-There is always an answer, so never stall on where to write. For shared work belonging to a real project, first run
-`thread.py bind <project>` (plain folder: writes the marker) or `thread.py link <project>` (clone).
+**Where a thread goes: each repo in `~/code` has its own project; work that belongs to no repo goes to
+`scratch`.** In full (first match wins; `thread.py where` shows which): personal iCloud repo/folder (see the
+exception below) → `THREAD_PROJECT` → the clone's `.threads` link → the nearest one-line `.threads-project`
+marker (for a repo in `~/code`, only one inside the repo) → a folder under `<Dropbox>/projects/<p>/…` belongs
+to `<p>` (data folders, a clone's symlinked `output/`) → the existing project named after the clone's `origin`
+repo → the host's `default-project` (HPC) → for a repo in `~/code`, a new project with that name → the
+catch-all `scratch` (`~/code` itself, `~`, Codex task folders, app scratch workspaces).
+There is always an answer, so never stall on where to write.
 
-**New shared work repo setup:** If the repo's confirmed Dropbox project already exists but its
+- **An unlinked repo in `~/code`:** just run `thread.py new`. It creates `projects/<repo>/threads` if needed and
+  links the clone. Only if the same repo already has a project under another name, run `thread.py link <project>` first.
+- **A chat running in `~/code` or another folder, about one repo:** `thread.py --root <repo> new "title"`. Later
+  commands find the thread by its full id from any folder, and the Stop hook accepts entries published there.
+- **`thread.py bind <project>`** is for a plain folder used for one project only. It refuses home, `~/code`, the
+  Dropbox root and `projects/`, and a marker found in one of those is ignored: it would claim everything below.
+
+**Linking a repo to a project with another name:** if that Dropbox project exists but its
 `projects/<project>/threads/` directory is missing, you may create that empty directory without
 asking again, subject to filesystem permissions. First verify the configured Dropbox root is available
 and the existing project folder is the right one. Then run `thread.py link <project>` in the clone.
-If an existing clone link is dangling or the project folder is missing, do not guess or create a
-replacement store. The personal iCloud rule below still applies.
+If an existing clone link is dangling, do not guess or create a replacement store. The personal iCloud
+rule below still applies.
 
 **Never create, edit, rename or delete thread records by hand.** The permission above covers the empty
 project directory only. All per-thread directories, metadata, and entries go through the helper:
@@ -47,8 +55,8 @@ prints the resolved store, project and host.
 
 **Hosts without Dropbox (HPC).** The store root is a synced mirror with the same layout,
 `~/threads/projects/<project>/threads/`, named in `~/.config/thread-handoff/store-root` (or
-`THREAD_STORE_ROOT`). Work outside a linked clone falls back to the project in
-`~/.config/thread-handoff/default-project` (`hpc`). A Mac coordinator runs `scripts/remote_sync.py sync`
+`THREAD_STORE_ROOT`). A clone of a repo that has a project uses that project; other work falls back to the one in
+`~/.config/thread-handoff/default-project` (`hpc`), and no new project is ever created there. A Mac coordinator runs `scripts/remote_sync.py sync`
 every 15 minutes: it copies everything new down, and copies up only files written by HPC (entries named
 `…-hpc-…`, threads created on HPC). Expect that delay in both directions. Use the same `thread.py`
 commands as everywhere else.
@@ -78,8 +86,9 @@ remaining files, and release the lease when idle. Keep `.threads/` ignored by Gi
 ## The rule that always applies
 
 **Every turn in a directory with a thread store ends with `thread.py log <id>`.** That includes quick
-answers; one bullet is enough. The Stop hook blocks once if no entry from this machine was published
-during the turn: publish it and finish, without arguing or working around it.
+answers; one bullet is enough. The Stop hook blocks once if this chat published no entry during the turn:
+publish it and finish, without arguing or working around it. Each entry names the chat that wrote it, so
+entries by other chats, or by agents this chat launched, never count for it and never bind it to their thread.
 
 If the hook or a command reports a **STORE PROBLEM**, stop writing records and tell the user. Examples:
 a dangling link (the Dropbox volume is unmounted or not synced), an unapproved real `.threads` directory
@@ -90,9 +99,10 @@ outside personal iCloud projects or an explicit `.local-only` store, or a missin
 1. The user names a thread or pastes an id or path: **RESUME** it.
 2. The user gives a task without naming a thread: run `thread.py list`. If an active thread clearly
    matches, say so in one sentence and resume it; otherwise **START**.
-3. The hook names the catch-all `scratch`: if the task clearly belongs to one of the projects it lists, `bind`
-   (or `link`, in a clone) and START there; otherwise START in `scratch`. Ask the user only if two projects fit.
-   In `scratch` the Stop gate starts enforcing once this session has a thread there; a trivial question needs none.
+3. The hook names the catch-all `scratch`: if the task is about a repo, START with `--root <repo>`; otherwise
+   START in `scratch`. Never put unrelated work in a project because it is listed or was used last.
+   In `scratch` and in an unlinked clone the Stop gate starts enforcing once this session has a thread; a trivial
+   question needs none.
 
 One thread per conversation. If the user changes subject completely, park this thread and start another.
 
@@ -152,8 +162,8 @@ commits. The accepted workflow authorizes task checkpoint commits/pushes, subjec
 scope; no unrelated files/commits, shared branch, force push, merge or deployment. Add `--release` only
 when clean and idle; otherwise log remaining local files and use `release --owner <owner>` once idle.
 Failed push means local-only code, never a portable handoff. Full SOP: shared kit
-`docs/thread-handoff/SOP.md`. The local helper refuses HPC cluster; preserve cluster-jobs live guards and
-its existing guarded remote update mechanism.
+`docs/thread-handoff/SOP.md`. The local helper refuses HPC cluster; follow the rules in the
+cluster-jobs skill there.
 
 ## EVERY TURN (before your final message)
 
@@ -173,6 +183,32 @@ EOF
 - Include `## Current state` whenever it changed. It **is** the cold-start handoff, and the newest one wins.
 - When the plan moved (a Step ticked, a Decision made, the Approach rewritten), publish a new full
   snapshot with `thread.py plan <id>`. Copy the previous plan from `show` and keep earlier Decisions lines.
+
+## User requests (recorded automatically)
+
+The prompt hook saves each prompt the user types to a host-local spool
+(`~/.cache/thread-handoff/spool/<session>/`). The next `log`, `new`, `plan` or `status` in that session
+files every pending prompt, in order, under `<thread>/requests/`, exactly as typed. Nothing is filtered or
+redacted; the user owns what their prompts contain. You never copy the user's words into a log yourself.
+
+- **Over 20,000 characters:** the hook names the request id and its spool file. Before `log`, run
+  `thread.py summarize <id> <request-id> <<'EOF' … EOF` with the objective, constraints, decisions and
+  requested deliverables. `log` refuses (and writes nothing) while such a request is pending, and the
+  Stop hook asks once if one is left after `plan`, `status` or `new`.
+- **Reading them:** `thread.py show <id>` prints a count; `--requests N` prints the last N prompts.
+- **Automated messages** (task notices, other agents' messages, relays from a project's coordinator, wake-ups that
+  start with `[AUTOMATED MESSAGE. NOT FROM THE PERSON.]`) are not the user's. They are filed the same way under
+  `<thread>/automated/`; `show --automated N` prints them. The user's own words that a relay cites are filed as a
+  request, marked `cited`. It counts as automated only if the
+  client's own record of the chat says that nobody typed it and nothing else is in it; in doubt it stays the user's. One
+  exception: Codex and Antigravity keep no such record, so there a single line that starts with that mark counts as
+  automated. A message in such a form is always kept whole, also over 20,000 characters. Requests
+  filed before this existed can be labelled by a file under `<thread>/labels/`; the records themselves never change.
+- **Delegated runs:** an agent launched by a different client (for example `codex exec` or `agy` from
+  Claude Code) records and files nothing; the outer session files its user's prompts. Same-client
+  delegation (`claude -p` from Claude Code) cannot be told apart, so launch it with `THREAD_HANDOFF_DISABLE=1`.
+- **Personal vs work:** a prompt typed in a personal iCloud project is only filed into a repo-local
+  thread, and a work prompt only into a Dropbox thread; the other kind waits in the spool.
 
 ## PARK / DONE
 

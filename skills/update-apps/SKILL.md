@@ -1,6 +1,6 @@
 ---
 name: update-apps
-description: Update this Mac's local web apps from their git remotes. For each app registered in the apps dashboard, fetch; if its checkout is behind origin/main, fast-forward it (only when that is safe); then, if that worked, work out whether the running app needs an update (restart, dependency install, deploy of a copy) and do it, checking the result with the dashboard. Use when the user asks to update, refresh, sync, pull or upgrade their apps or local apps, asks whether any app is behind its remote or running old code, asks what last night's automatic update did, or says "update-apps". It also runs by itself every night at 2:00 (a LaunchAgent). This Mac only; the other Mac runs its own copy.
+description: Update this Mac's dashboard-registered local web apps from `origin/main` (safe fast-forward only), restart or deploy outdated services, and verify with the dashboard. Use when asked to update/sync/upgrade local apps, check whether any app is behind its remote, or inspect last night's 02:00 auto-update.
 metadata:
   version: "1.2.0"
   author: "Ruidong Chen"

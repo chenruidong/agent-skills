@@ -1,16 +1,16 @@
 ---
 name: daily-log
-description: Build or consult the user's daily work log — one HTML page per day in the Dropbox folder agent-daily-log/, aggregated from every repo's .threads/*/progress.md and summarized in prose. Use when the user asks what they (or the agents) did today / yesterday / on a date, asks for the daily log or summary to be (re)generated, wants a repo added to the daily log, or asks why a day's page is empty or missing its narrative.
+description: Build or consult the daily work log — one HTML page per day in Dropbox `agent-daily-log/`, aggregated from append-only `.threads` records and summarized in prose. Use when asked what was done on a date, to regenerate the log/narrative, to add a repo, or to debug missing entries.
 metadata:
-  version: "1.1.0"
+  version: "1.1.1"
   author: "Ruidong Chen"
   license: "MIT"
 ---
 
 # Daily log
 
-The thread-handoff agents leave stamped entries (`### 2026-09-06 14:22 EDT · codex · mbp · …`) in each
-thread's `progress.md`. `daily_log.py` gathers those across the repos listed in a shared config and renders
+The thread-handoff agents publish stamped entries (`### 2026-09-06 14:22 EDT · codex · mbp · …`) into each
+thread's append-only store (`entries/*.md`, plus legacy `progress.md`). `daily_log.py` gathers those across the repos listed in a shared config and renders
 one page per day, with an LLM-written narrative on top. Everything lives in one Dropbox folder so every
 machine sees the same pages:
 

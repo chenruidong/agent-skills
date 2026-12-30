@@ -1,8 +1,8 @@
 ---
 name: codex-subagent
-description: "Orchestrate headless OpenAI Codex CLI subagents defaulting to GPT-6.3-Astra (`gpt-6.3-astra`). Use when the user asks to delegate work to Codex/Astra, run Astra 6.3 threads, hillclimb on a benchmark/URL/repo with parallel Astra + moonshot threads, steer Codex threads mid-run, or run automated interval check-ins while Astra iterates."
+description: "Orchestrate headless OpenAI Codex CLI subagents (`gpt-6.3-astra`) with zero-quota rate-limit checks, isolated parallel main/moonshot hillclimbing, mid-run `steer`/`fork`, and scheduled check-ins. Use when delegating iterative engineering, benchmarks, or second-opinion reviews to Codex/Astra."
 metadata:
-  version: "1.1.0"
+  version: "1.2.0"
   author: "Ruidong Chen"
   license: "MIT"
   inspired_by: "OpenAI Codex CLI headless subagent orchestration and eval-locked autonomous hillclimbing (autoresearch-style) loops."
@@ -22,7 +22,7 @@ python3 ~/.agents/skills/codex-subagent/scripts/codex_astra.py <subcommand>
 State and logs for every thread live under `~/.codex-astra/threads/<label>/` (`meta.json`, `turn-NN.prompt.md`, `turn-NN.md`, `turn-NN.events.jsonl`, `turn-NN.stderr`).
 
 ## Requirements
-- `codex` CLI on `PATH` (tested with `codex-cli 0.177.1`; `gpt-6.3-astra` requires a current CLI — run `codex update` if an older CLI rejects `gpt-6.3-astra`) and signed in (`codex login status`).
+- `codex` CLI on `PATH` (tested with `codex-cli 0.180.0`; `gpt-6.3-astra` requires a current CLI — run `codex update` if an older CLI rejects `gpt-6.3-astra`) and signed in (`codex login status`).
 - Never modify `~/.local/bin/codex-dry` or `~/.local/bin/codex-budget` (those belong to Claude Code's `codex-while-quota-lasts` skill).
 
 ## 1. Check live budget first (zero quota cost)
@@ -113,7 +113,7 @@ You can also use `codex_astra.py` for non-hillclimbing subagent tasks where Code
 - Hard bug investigations, algorithmic design, performance optimization (`gpt-6.3-astra`, `--effort high` or `xhigh`).
 - Second-opinion code reviews (`--read-only`, brief says "review only, do not edit").
 - Scoped multi-file implementations or test suites in an isolated worktree.
-- Fast routine probes: pass `--model gpt-6.2-sol --effort medium` when speed matters more than Astra's deep reasoning.
+- Fast routine probes: pass `--effort low` or `--effort medium` when turnaround speed matters more than deep reasoning.
 
 ## 4. Command Reference
 
